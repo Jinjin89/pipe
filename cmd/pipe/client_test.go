@@ -13,7 +13,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pipe/internal/clientctl"
@@ -171,6 +173,8 @@ type fakeClientSession struct {
 	servers    func() []netip.AddrPort
 	onStopped  func()
 	afterReady func()
+	beforeStop func()
+	ready      func() error
 	open       bool
 }
 
@@ -179,6 +183,7 @@ func (s *fakeClientSession) StartWithReady(_ clientctl.Options, ready func() err
 	if s.startErr != nil {
 		return s.startErr
 	}
+	s.ready = ready
 	s.open = true
 	if err := ready(); err != nil {
 		s.closeEngine()
@@ -194,6 +199,9 @@ func (s *fakeClientSession) closeEngine() {
 }
 
 func (s *fakeClientSession) Stop() error {
+	if s.beforeStop != nil {
+		s.beforeStop()
+	}
 	*s.calls = append(*s.calls, "stop")
 	if s.open {
 		s.closeEngine()
@@ -232,6 +240,13 @@ func (d *fakeClientDNS) Restore() error {
 func (d *fakeClientDNS) Servers() []netip.AddrPort {
 	return []netip.AddrPort{netip.MustParseAddrPort("[fe80::1%en0]:53")}
 }
+
+type contextClientDNS struct {
+	fakeClientDNS
+	setContext func(context.Context) error
+}
+
+func (d *contextClientDNS) SetContext(ctx context.Context) error { return d.setContext(ctx) }
 
 func TestRunClientDNSLifecycle(t *testing.T) {
 	failure := errors.New("test failure")
@@ -297,6 +312,89 @@ func TestRunClientDNSLifecycle(t *testing.T) {
 			if stderr.String() != wantOutput {
 				t.Fatalf("stderr %q, want %q", stderr.String(), wantOutput)
 			}
+		})
+	}
+}
+
+func TestRunClientCancelsBackgroundDNSBeforeStop(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failoverErr error
+	}{
+		{name: "context cancellation"},
+		{name: "failover error", failoverErr: errors.New("failover stopped")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var calls []string
+				var stderr bytes.Buffer
+				var setCalls atomic.Int32
+				retryStarted := make(chan context.Context, 1)
+				retryDone := make(chan error, 1)
+				failoverErrors := make(chan error, 1)
+				var retryCtx context.Context
+				dns := &contextClientDNS{
+					fakeClientDNS: fakeClientDNS{calls: &calls},
+					setContext: func(ctx context.Context) error {
+						if setCalls.Add(1) == 2 {
+							retryStarted <- ctx
+							<-ctx.Done()
+							// Model subprocess cleanup after cancellation.
+							time.Sleep(time.Millisecond)
+							return ctx.Err()
+						}
+						return nil
+					},
+				}
+				ctl := &fakeClientSession{calls: &calls}
+				ctl.afterReady = func() {
+					go func() { retryDone <- ctl.ready() }()
+					synctest.Wait()
+					select {
+					case retryCtx = <-retryStarted:
+					default:
+						t.Fatal("background readiness did not enter SetContext")
+					}
+					if tc.failoverErr != nil {
+						failoverErrors <- tc.failoverErr
+					} else {
+						cancel()
+					}
+				}
+				ctl.beforeStop = func() {
+					if retryCtx == nil || retryCtx.Err() != context.Canceled {
+						t.Error("Stop ran before the background DNS context was canceled")
+					}
+				}
+
+				if err := runClientSession(ctx, ctl, clientctl.Options{TUN: true}, dns, failoverErrors, &stderr); !errors.Is(err, tc.failoverErr) {
+					t.Fatalf("session error %v, want %v", err, tc.failoverErr)
+				}
+				synctest.Wait()
+				select {
+				case err := <-retryDone:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("background readiness returned %v, want cancellation", err)
+					}
+				default:
+					t.Fatal("session returned before background DNS setup finished")
+				}
+				if err := ctl.ready(); !errors.Is(err, context.Canceled) {
+					t.Fatalf("readiness after shutdown returned %v, want cancellation", err)
+				}
+				if n := setCalls.Load(); n != 2 {
+					t.Fatalf("SetContext called %d times, want two", n)
+				}
+				want := []string{"repair DNS", "provide LAN DNS", "start", "stop", "close engine", "restore DNS"}
+				if !slices.Equal(calls, want) {
+					t.Fatalf("lifecycle %v, want %v", calls, want)
+				}
+				if got, want := stderr.String(), "Client started in TUN mode\n"; got != want {
+					t.Fatalf("stderr %q, want %q", got, want)
+				}
+			})
 		})
 	}
 }

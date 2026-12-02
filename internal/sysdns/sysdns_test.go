@@ -3,14 +3,19 @@
 package sysdns
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type dnsCommandRecorder struct {
@@ -276,6 +281,495 @@ func TestSetExtendsSnapshotWithoutRecapturingSavedServices(t *testing.T) {
 	}
 }
 
+const (
+	listNetworkServices = "/usr/sbin/networksetup -listallnetworkservices"
+	getNetworkLocation  = "/usr/sbin/networksetup -getcurrentlocation"
+	showScutilServices  = "/usr/sbin/scutil show ^(Setup:/?|Setup:/Network/Service/[^/]+(/DNS)?)$ pattern"
+	setWiFiDNS          = "/usr/sbin/networksetup -setdnsservers Wi-Fi " + TUNDNSAddress
+	setEthernetDNS      = "/usr/sbin/networksetup -setdnsservers Ethernet " + TUNDNSAddress
+	flushDNSCache       = "/usr/bin/dscacheutil -flushcache"
+	reloadDNSResponder  = "/usr/bin/killall -HUP mDNSResponder"
+
+	armedEthernetDNS = `  Setup:/Network/Service/ETHERNET-3456/DNS : <dictionary> {
+    ServerAddresses : <array> {
+      0 : 172.19.0.2
+    }
+  }
+`
+	ethernetScutil = `  Setup:/Network/Service/ETHERNET-3456 : <dictionary> {
+    UserDefinedName : Ethernet
+  }
+`
+	armedScutilSnapshot = `<dictionary> {
+  Setup: : <dictionary> {
+    CurrentSet : /Sets/SET-A
+  }
+  Setup:/ : <dictionary> {
+    UserDefinedName : Location A
+  }
+  Setup:/Network/Service/WIFI-1234 : <dictionary> {
+    Metadata : <array> {
+      0 : <dictionary> {
+        UserDefinedName : Nested
+      }
+    }
+    UserDefinedName : Wi-Fi
+  }
+  Setup:/Network/Service/WIFI-1234/DNS : <dictionary> {
+    Metadata : <dictionary> {
+      ServerAddresses : <array> {
+        0 : 1.1.1.1
+      }
+    }
+    ServerAddresses : <array> {
+      0 : 172.19.0.2
+    }
+  }
+  Setup:/Network/Service/OLD-2345 : <dictionary> {
+    UserDefinedName : Wi-Fi
+    __INACTIVE__ : 1
+  }
+` + ethernetScutil + armedEthernetDNS + "}\n"
+)
+
+func armedDNSCommands() map[string]string {
+	outputs := baseDNSCommands()
+	outputs[getNetworkLocation] = "Location A\n"
+	outputs[showScutilServices] = armedScutilSnapshot
+	return outputs
+}
+
+func TestSetSkipsWritesWhenScutilVerifiesArmedServices(t *testing.T) {
+	recorder := &dnsCommandRecorder{outputs: armedDNSCommands()}
+	path := filepath.Join(t.TempDir(), "dns.armed")
+	manager := New(Networksetup{Run: recorder.run}, path)
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		listNetworkServices,
+		"/usr/sbin/networksetup -getdnsservers Wi-Fi",
+		"/usr/sbin/networksetup -getdnsservers Ethernet",
+		"/usr/sbin/scutil show State:/Network/Global/DNS",
+		listNetworkServices, getNetworkLocation, setWiFiDNS, setEthernetDNS, listNetworkServices,
+		getNetworkLocation, showScutilServices, flushDNSCache, reloadDNSResponder,
+	}
+	if !reflect.DeepEqual(recorder.calls, want) {
+		t.Fatalf("first Set commands:\n%q\nwant:\n%q", recorder.calls, want)
+	}
+
+	want = []string{listNetworkServices, listNetworkServices, getNetworkLocation, showScutilServices, listNetworkServices, getNetworkLocation}
+	for range 2 {
+		recorder.calls = nil
+		if err := manager.Set(); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(recorder.calls, want) {
+			t.Fatalf("verified Set commands:\n%q\nwant:\n%q", recorder.calls, want)
+		}
+	}
+
+	recorder.calls = nil
+	manager = New(Networksetup{Run: recorder.run}, path)
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	want = []string{
+		listNetworkServices, listNetworkServices, getNetworkLocation, setWiFiDNS, setEthernetDNS,
+		listNetworkServices, getNetworkLocation, showScutilServices, flushDNSCache, reloadDNSResponder,
+	}
+	if !reflect.DeepEqual(recorder.calls, want) {
+		t.Fatalf("first Set with an existing snapshot commands:\n%q\nwant:\n%q", recorder.calls, want)
+	}
+}
+
+func TestSetReappliesWhenPreferencesSignatureCannotBeVerified(t *testing.T) {
+	for _, change := range []string{"between sets", "during scutil verification", "unavailable"} {
+		t.Run(change, func(t *testing.T) {
+			recorder := &dnsCommandRecorder{outputs: armedDNSCommands()}
+			signature, available := "initial", true
+			manager := New(Networksetup{
+				Run: recorder.run,
+				PrefsSignature: func() (string, bool) {
+					return signature, available
+				},
+			}, filepath.Join(t.TempDir(), "dns.armed"))
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Keep returning the original armed Setup: snapshot.
+			switch change {
+			case "during scutil verification":
+				recorder.before = func(call string) {
+					if call == showScutilServices {
+						signature = "updated"
+					}
+				}
+			case "unavailable":
+				available = false
+			default:
+				signature = "updated"
+			}
+			checkReapply := func() {
+				t.Helper()
+				recorder.calls = nil
+				if err := manager.Set(); err != nil {
+					t.Fatal(err)
+				}
+				calls := strings.Join(recorder.calls, "\n")
+				for _, want := range []string{setWiFiDNS, setEthernetDNS, flushDNSCache, reloadDNSResponder} {
+					if !strings.Contains(calls, want) {
+						t.Fatalf("Set did not reapply DNS with an unverifiable preferences signature: %q", recorder.calls)
+					}
+				}
+				if strings.Contains(calls, "-getdnsservers") {
+					t.Fatalf("Set recaptured saved DNS: %q", recorder.calls)
+				}
+			}
+			checkReapply()
+
+			recorder.before = nil
+			if !available {
+				// The previous write could not establish a signature.
+				available = true
+				checkReapply()
+			}
+			recorder.calls = nil
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{listNetworkServices, listNetworkServices, getNetworkLocation, showScutilServices, listNetworkServices, getNetworkLocation}
+			if !reflect.DeepEqual(recorder.calls, want) {
+				t.Fatalf("Set did not skip writes with the refreshed preferences signature: %q", recorder.calls)
+			}
+		})
+	}
+}
+
+func TestSetReappliesAfterNetworkLocationSwitch(t *testing.T) {
+	outputs := armedDNSCommands()
+	outputs[listNetworkServices] = "Wi-Fi\n"
+	locationA := strings.Replace(armedScutilSnapshot, ethernetScutil+armedEthernetDNS, "", 1)
+	locationB := strings.NewReplacer("SET-A", "SET-B", "Location A", "Location B", "WIFI-1234", "WIFI-5678").Replace(locationA)
+	outputs[showScutilServices] = locationA
+	dnsByLocation := map[string]string{"Location A\n": "192.168.1.1", "Location B\n": "1.1.1.1"}
+	recorder := &dnsCommandRecorder{outputs: outputs, before: func(call string) {
+		if call == setWiFiDNS {
+			dnsByLocation[outputs[getNetworkLocation]] = TUNDNSAddress
+		}
+	}}
+	manager := New(Networksetup{Run: recorder.run}, filepath.Join(t.TempDir(), "dns.armed"))
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+
+	outputs[getNetworkLocation] = "Location B\n"
+	for _, snapshot := range []string{locationA, locationA, locationB} {
+		outputs[showScutilServices] = snapshot
+		dnsByLocation["Location B\n"] = "1.1.1.1"
+		recorder.calls = nil
+		if err := manager.Set(); err != nil {
+			t.Fatal(err)
+		}
+		calls := strings.Join(recorder.calls, "\n")
+		if dnsByLocation["Location B\n"] != TUNDNSAddress || !strings.Contains(calls, flushDNSCache) ||
+			!strings.Contains(calls, reloadDNSResponder) || strings.Contains(calls, "-getdnsservers") {
+			t.Fatalf("Set failed to arm Location B using the saved snapshot: %q", recorder.calls)
+		}
+	}
+
+	recorder.calls = nil
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{listNetworkServices, listNetworkServices, getNetworkLocation, showScutilServices, listNetworkServices, getNetworkLocation}
+	if !reflect.DeepEqual(recorder.calls, want) {
+		t.Fatalf("Set failed to use the refreshed Location B fingerprint: %q", recorder.calls)
+	}
+}
+
+func TestSetReappliesWhenPublishedNetworkIdentityChanges(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		old  string
+		new  string
+	}{
+		{"current set", "/Sets/SET-A", "/Sets/SET-B"},
+		{"service ID", "WIFI-1234", "WIFI-5678"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := &dnsCommandRecorder{outputs: armedDNSCommands()}
+			manager := New(Networksetup{Run: recorder.run}, filepath.Join(t.TempDir(), "dns.armed"))
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+			recorder.outputs[showScutilServices] = strings.ReplaceAll(armedScutilSnapshot, test.old, test.new)
+			recorder.calls = nil
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+			calls := strings.Join(recorder.calls, "\n")
+			if !strings.Contains(calls, setWiFiDNS) || !strings.Contains(calls, flushDNSCache) {
+				t.Fatalf("Set skipped writes after the %s changed: %q", test.name, recorder.calls)
+			}
+		})
+	}
+}
+
+func TestSetReappliesWithUnmatchedActiveService(t *testing.T) {
+	outputs := armedDNSCommands()
+	const extraService = `  Setup:/Network/Service/USB-7890 : <dictionary> {
+    UserDefinedName : USB LAN
+  }
+`
+	extraDNS := strings.Replace(armedEthernetDNS, "ETHERNET-3456", "USB-7890", 1)
+	outputs[showScutilServices] = strings.TrimSuffix(armedScutilSnapshot, "}\n") + extraService + extraDNS + "}\n"
+	recorder := &dnsCommandRecorder{outputs: outputs}
+	manager := New(Networksetup{Run: recorder.run}, filepath.Join(t.TempDir(), "dns.armed"))
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	recorder.calls = nil
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		listNetworkServices, listNetworkServices, getNetworkLocation, setWiFiDNS, setEthernetDNS,
+		listNetworkServices, getNetworkLocation, showScutilServices, flushDNSCache, reloadDNSResponder,
+	}
+	if !reflect.DeepEqual(recorder.calls, want) {
+		t.Fatalf("Set trusted a snapshot with an unmatched active service: %q", recorder.calls)
+	}
+}
+
+func TestSetReappliesWhenScutilCannotVerifyArmedServices(t *testing.T) {
+	ethernetDNS := func(dns string) string {
+		return strings.Replace(armedScutilSnapshot, armedEthernetDNS, dns, 1)
+	}
+	addEntry := func(entry string) string {
+		return strings.TrimSuffix(armedScutilSnapshot, "}\n") + entry + "}\n"
+	}
+	const resolverEntry = "      0 : " + TUNDNSAddress + "\n"
+	oldDNS := strings.Replace(armedEthernetDNS, "ETHERNET-3456", "OLD-2345", 1)
+	for _, tt := range []struct {
+		name     string
+		snapshot string
+		err      error
+	}{
+		{name: "drifted DNS", snapshot: ethernetDNS(strings.Replace(armedEthernetDNS, TUNDNSAddress, "1.1.1.1", 1))},
+		{name: "quoted DNS address", snapshot: ethernetDNS(strings.Replace(armedEthernetDNS, TUNDNSAddress, `"`+TUNDNSAddress+`"`, 1))},
+		{name: "missing DNS key", snapshot: ethernetDNS("")},
+		{name: "disabled Ethernet", snapshot: strings.Replace(armedScutilSnapshot, "UserDefinedName : Ethernet", "UserDefinedName : Ethernet\n    __INACTIVE__ : 1", 1)},
+		{name: "disabled DNS", snapshot: ethernetDNS(strings.Replace(armedEthernetDNS, "    ServerAddresses", "    __INACTIVE__ : 1\n    ServerAddresses", 1))},
+		{name: "show error", snapshot: armedScutilSnapshot, err: os.ErrPermission},
+		{name: "truncated snapshot", snapshot: strings.TrimSuffix(armedScutilSnapshot, "}\n")},
+		{name: "extra response", snapshot: armedScutilSnapshot + "<dictionary> {\n}\n"},
+		{name: "unbalanced nested dictionary", snapshot: ethernetDNS(strings.TrimSuffix(armedEthernetDNS, "  }\n"))},
+		{name: "duplicate key", snapshot: addEntry(ethernetScutil)},
+		{name: "duplicate active Wi-Fi", snapshot: strings.Replace(addEntry(oldDNS), "    __INACTIVE__ : 1\n", "", 1)},
+		{name: "empty active name", snapshot: addEntry("  Setup:/Network/Service/EMPTY : <dictionary> {\n    UserDefinedName : \n  }\n")},
+		{name: "missing setup root", snapshot: strings.Replace(armedScutilSnapshot, "  Setup:/ : <dictionary> {\n    UserDefinedName : Location A\n  }\n", "", 1)},
+		{name: "empty current set", snapshot: strings.Replace(armedScutilSnapshot, "CurrentSet : /Sets/SET-A", "CurrentSet : ", 1)},
+		{name: "extra DNS address", snapshot: ethernetDNS(strings.Replace(armedEthernetDNS, resolverEntry, resolverEntry+"      1 : 1.1.1.1\n", 1))},
+		{name: "unparseable extra DNS address", snapshot: ethernetDNS(strings.Replace(armedEthernetDNS, resolverEntry, resolverEntry+"      1 : invalid\n", 1))},
+		{name: "nested DNS only", snapshot: ethernetDNS(`  Setup:/Network/Service/ETHERNET-3456/DNS : <dictionary> {
+    Metadata : <dictionary> {
+      ServerAddresses : <array> {
+        0 : 172.19.0.2
+      }
+    }
+  }
+`)},
+		{name: "whitespace in service ID", snapshot: strings.ReplaceAll(armedScutilSnapshot, "ETHERNET-3456", "ETHERNET-3456 ")},
+		{name: "newline in service ID", snapshot: strings.ReplaceAll(armedScutilSnapshot, "ETHERNET-3456", "ETHERNET-3456\ninvalid")},
+		{name: "unexpected key", snapshot: addEntry("  Setup:/Network/Service/UNEXPECTED/IPv4 : <dictionary> {\n  }\n")},
+		{name: "wrong value type", snapshot: addEntry("  Setup:/Network/Service/UNEXPECTED : <array> {\n  }\n")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := &dnsCommandRecorder{outputs: armedDNSCommands()}
+			manager := New(Networksetup{Run: recorder.run}, filepath.Join(t.TempDir(), "dns.armed"))
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+			recorder.calls = nil
+			recorder.outputs[showScutilServices] = tt.snapshot
+			if tt.err != nil {
+				recorder.fail = map[string]error{showScutilServices: tt.err}
+			}
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				listNetworkServices, listNetworkServices, getNetworkLocation, showScutilServices, setWiFiDNS, setEthernetDNS,
+				listNetworkServices, getNetworkLocation, showScutilServices, flushDNSCache, reloadDNSResponder,
+			}
+			if !reflect.DeepEqual(recorder.calls, want) {
+				t.Fatalf("fallback commands:\n%q\nwant:\n%q", recorder.calls, want)
+			}
+		})
+	}
+}
+
+func TestSetRechecksServicesAfterScutilVerification(t *testing.T) {
+	recorder := &dnsCommandRecorder{outputs: armedDNSCommands()}
+	manager := New(Networksetup{Run: recorder.run}, filepath.Join(t.TempDir(), "dns.armed"))
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	recorder.before = func(call string) {
+		if call == showScutilServices {
+			recorder.outputs[listNetworkServices] = "An asterisk denotes a disabled service.\nWi-Fi\nEthernet\nUSB LAN\n"
+			recorder.outputs["/usr/sbin/networksetup -getdnsservers USB LAN"] = "There aren't any DNS Servers set on USB LAN.\n"
+		}
+	}
+	recorder.calls = nil
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	calls := strings.Join(recorder.calls, "\n")
+	if strings.Count(calls, "-getdnsservers") != 1 ||
+		!strings.Contains(calls, "-getdnsservers USB LAN") ||
+		!strings.Contains(calls, "-setdnsservers USB LAN "+TUNDNSAddress) {
+		t.Fatalf("Set failed to capture and apply DNS to the new service:\n%s", calls)
+	}
+}
+
+func TestSetWritesAfterFailedRestoreOrRepair(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		restore func(*Manager) error
+	}{
+		{"restore", (*Manager).Restore},
+		{"repair", (*Manager).Repair},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := &dnsCommandRecorder{outputs: armedDNSCommands()}
+			manager := New(Networksetup{Run: recorder.run}, filepath.Join(t.TempDir(), "dns.armed"))
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+			recorder.fail = map[string]error{listNetworkServices: os.ErrPermission}
+			if err := test.restore(manager); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("restore or repair returned %v, want permission error", err)
+			}
+			recorder.fail = nil
+			recorder.calls = nil
+			if err := manager.Set(); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				listNetworkServices, listNetworkServices, getNetworkLocation, setWiFiDNS, setEthernetDNS,
+				listNetworkServices, getNetworkLocation, showScutilServices, flushDNSCache, reloadDNSResponder,
+			}
+			if !reflect.DeepEqual(recorder.calls, want) {
+				t.Fatalf("Set commands after %s:\n%q\nwant:\n%q", test.name, recorder.calls, want)
+			}
+		})
+	}
+}
+
+func TestSetFlushesAfterPostWriteListFailure(t *testing.T) {
+	recorder := &dnsCommandRecorder{outputs: armedDNSCommands()}
+	manager := New(Networksetup{Run: recorder.run}, filepath.Join(t.TempDir(), "dns.armed"))
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	driftedDNS := strings.Replace(armedEthernetDNS, TUNDNSAddress, "1.1.1.1", 1)
+	recorder.outputs[showScutilServices] = strings.Replace(armedScutilSnapshot, armedEthernetDNS, driftedDNS, 1)
+	recorder.before = func(call string) {
+		if call == setEthernetDNS {
+			recorder.fail = map[string]error{listNetworkServices: os.ErrPermission}
+			recorder.outputs[showScutilServices] = armedScutilSnapshot
+		}
+	}
+	recorder.calls = nil
+	if err := manager.Set(); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("post-write list returned %v, want permission error", err)
+	}
+	want := []string{
+		listNetworkServices, listNetworkServices, getNetworkLocation, showScutilServices, setWiFiDNS, setEthernetDNS,
+		listNetworkServices, flushDNSCache, reloadDNSResponder,
+	}
+	if !reflect.DeepEqual(recorder.calls, want) {
+		t.Fatalf("Set commands after post-write failure:\n%q\nwant:\n%q", recorder.calls, want)
+	}
+
+	recorder.fail = nil
+	recorder.before = nil
+	recorder.calls = nil
+	if err := manager.Set(); err != nil {
+		t.Fatal(err)
+	}
+	want = []string{listNetworkServices, listNetworkServices, getNetworkLocation, showScutilServices, listNetworkServices, getNetworkLocation}
+	if !reflect.DeepEqual(recorder.calls, want) {
+		t.Fatalf("verified retry commands:\n%q\nwant:\n%q", recorder.calls, want)
+	}
+}
+
+func TestSetContextWithCanceledContextDoesNotTouchBackend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dns.armed")
+	manager := New(struct{ Backend }{}, path)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := manager.SetContext(ctx); err != context.Canceled {
+		t.Fatalf("SetContext returned %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("canceled Set changed the armed snapshot: %v", err)
+	}
+}
+
+func TestSetContextCancelsInFlightWrite(t *testing.T) {
+	recorder := &dnsCommandRecorder{outputs: baseDNSCommands()}
+	started := make(chan struct{})
+	backend := Networksetup{RunContext: func(ctx context.Context, name string, args ...string) (string, error) {
+		out, err := recorder.run(name, args...)
+		if recorder.calls[len(recorder.calls)-1] == setWiFiDNS {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return out, err
+	}}
+	path := filepath.Join(t.TempDir(), "dns.armed")
+	manager := New(backend, path)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- manager.SetContext(ctx) }()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("SetContext returned before the write started: %v", err)
+	case <-timeout.C:
+		t.Fatal("SetContext did not reach the write")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SetContext returned %v, want context.Canceled", err)
+		}
+	case <-timeout.C:
+		t.Fatal("canceling SetContext did not release the write")
+	}
+	if last := recorder.calls[len(recorder.calls)-1]; last != setWiFiDNS {
+		t.Fatalf("commands ran after the canceled write: %q", recorder.calls)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("canceled Set lost the armed snapshot: %v", err)
+	}
+	if err := manager.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("armed snapshot remained after Restore: %v", err)
+	}
+}
+
 func TestSetFailureKeepsServicesThatCouldNotBeRolledBack(t *testing.T) {
 	recorder := &dnsCommandRecorder{outputs: baseDNSCommands(), fail: map[string]error{
 		"/usr/sbin/networksetup -setdnsservers Ethernet " + TUNDNSAddress:     os.ErrPermission,
@@ -386,6 +880,124 @@ func TestCurrentServersUsePrimaryServiceAndSavedGlobalFallback(t *testing.T) {
 	}
 	if !reflect.DeepEqual(actual, want) {
 		t.Fatalf("saved resolver fallback: %v", actual)
+	}
+}
+
+type serversTestBackend struct {
+	Backend
+	apply   func()
+	current func() []netip.AddrPort
+}
+
+func (b serversTestBackend) Capture() (json.RawMessage, error) {
+	return json.RawMessage(`{"global":["192.0.2.53"]}`), nil
+}
+
+func (b serversTestBackend) Apply(json.RawMessage) error {
+	b.apply()
+	return nil
+}
+
+func (b serversTestBackend) CurrentServers() ([]netip.AddrPort, error) {
+	return b.current(), nil
+}
+
+func TestServersCompletesWhileSetIsApplying(t *testing.T) {
+	applying := make(chan struct{})
+	release := make(chan struct{})
+	finishApply := sync.OnceFunc(func() { close(release) })
+	defer finishApply()
+	backend := serversTestBackend{
+		Backend: Networksetup{},
+		apply: func() {
+			close(applying)
+			<-release
+		},
+		current: func() []netip.AddrPort {
+			return []netip.AddrPort{netip.MustParseAddrPort(TUNDNSAddress + ":53")}
+		},
+	}
+	manager := New(backend, filepath.Join(t.TempDir(), "dns.armed"))
+	setDone := make(chan error, 1)
+	go func() { setDone <- manager.Set() }()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-applying:
+	case err := <-setDone:
+		t.Fatalf("Set returned before Apply: %v", err)
+	case <-timeout.C:
+		t.Fatal("Set did not reach Apply")
+	}
+
+	serversDone := make(chan []netip.AddrPort, 1)
+	go func() { serversDone <- manager.Servers() }()
+	select {
+	case got := <-serversDone:
+		want := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("Servers returned %v, want saved resolver %v", got, want)
+		}
+	case <-timeout.C:
+		t.Fatal("Servers blocked while Set was in Apply")
+	}
+	finishApply()
+	select {
+	case err := <-setDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-timeout.C:
+		t.Fatal("Set did not finish after Apply was released")
+	}
+}
+
+func TestServersReadsFreshStateDuringEarlierLookup(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finishLookup := sync.OnceFunc(func() { close(release) })
+	defer finishLookup()
+	var reads atomic.Int32
+	first := netip.MustParseAddrPort("192.0.2.53:53")
+	next := netip.MustParseAddrPort("192.0.2.54:53")
+	manager := New(serversTestBackend{current: func() []netip.AddrPort {
+		if reads.Add(1) == 1 {
+			close(started)
+			<-release
+			return []netip.AddrPort{first}
+		}
+		return []netip.AddrPort{next}
+	}}, filepath.Join(t.TempDir(), "dns.armed"))
+
+	firstResult := make(chan []netip.AddrPort, 1)
+	go func() { firstResult <- manager.Servers() }()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-started:
+	case <-timeout.C:
+		t.Fatal("first lookup did not start")
+	}
+
+	nextResult := make(chan []netip.AddrPort, 1)
+	go func() { nextResult <- manager.Servers() }()
+	select {
+	case got := <-nextResult:
+		if len(got) != 1 || got[0] != next || reads.Load() != 2 {
+			t.Fatalf("second lookup got %v after %d reads, want [%v] after 2 reads", got, reads.Load(), next)
+		}
+	case <-timeout.C:
+		t.Fatal("second lookup waited for the earlier lookup")
+	}
+
+	finishLookup()
+	select {
+	case got := <-firstResult:
+		if len(got) != 1 || got[0] != first {
+			t.Fatalf("first lookup got %v, want [%v]", got, first)
+		}
+	case <-timeout.C:
+		t.Fatal("first lookup did not finish after release")
 	}
 }
 

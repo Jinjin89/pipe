@@ -710,7 +710,7 @@ func TestHelperSetsDNSBeforeStartupProbes(t *testing.T) {
 			s.lmu.Lock()
 			armed := s.active
 			s.lmu.Unlock()
-			if armed || ses.running() || s.dnsTUN {
+			if armed || ses.running() || s.dnsTUN.Load() {
 				t.Fatal("engine, DNS override, or lease survived shutdown")
 			}
 		})
@@ -719,12 +719,13 @@ func TestHelperSetsDNSBeforeStartupProbes(t *testing.T) {
 
 func TestHelperApplyWithoutTUNRestoresDNS(t *testing.T) {
 	dns := &fakeSystemDNS{}
-	s := &server{opts: ServeOptions{DNS: dns}, dnsTUN: true}
-	if err := s.updateDNS(false); err != nil {
+	s := &server{opts: ServeOptions{DNS: dns}}
+	s.dnsTUN.Store(true)
+	if err := s.restoreDNS(); err != nil {
 		t.Fatal(err)
 	}
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"restore"}) || s.dnsTUN {
-		t.Fatalf("DNS state after non-TUN apply: %v, dnsTUN=%v", got, s.dnsTUN)
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"restore"}) || s.dnsTUN.Load() {
+		t.Fatalf("DNS state after non-TUN apply: %v, dnsTUN=%v", got, s.dnsTUN.Load())
 	}
 }
 
@@ -754,7 +755,8 @@ func TestHelperSetModeLossRestoresDNS(t *testing.T) {
 func TestHelperApplyDoesNotSetDNSWhenSessionIsOff(t *testing.T) {
 	dns := &fakeSystemDNS{}
 	ses := &fakeSession{applyOff: true}
-	s := &server{opts: ServeOptions{Session: ses, DNS: dns, FirstHold: time.Hour}, dnsTUN: true}
+	s := &server{opts: ServeOptions{Session: ses, DNS: dns, FirstHold: time.Hour}}
+	s.dnsTUN.Store(true)
 	opts := testOptions(t)
 	opts.TUN = true
 	wire, _ := EncodeOptions(opts)
@@ -762,8 +764,8 @@ func TestHelperApplyDoesNotSetDNSWhenSessionIsOff(t *testing.T) {
 	if _, errText := s.dispatch(context.Background(), Request{Method: "apply", Params: params}); errText == "" {
 		t.Fatal("off session accepted TUN apply")
 	}
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"restore"}) || s.dnsTUN {
-		t.Fatalf("DNS after applying to an off session: calls=%v dnsTUN=%v", got, s.dnsTUN)
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"restore"}) || s.dnsTUN.Load() {
+		t.Fatalf("DNS after applying to an off session: calls=%v dnsTUN=%v", got, s.dnsTUN.Load())
 	}
 }
 
@@ -774,7 +776,7 @@ func TestUnexpectedSessionStopHookRestoresDNS(t *testing.T) {
 	prepareSystemDNS(&opts)
 	s := &server{opts: opts}
 	s.setSessionStopHook()
-	if err := s.updateDNS(true); err != nil {
+	if err := s.applyDNSForEpoch(s.currentDNSEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	s.armLease()
@@ -805,7 +807,7 @@ func TestLateSessionStopHookKeepsANewSession(t *testing.T) {
 	opts := ServeOptions{Session: ses, DNS: dns, FirstHold: time.Hour, LastHold: time.Hour}
 	prepareSystemDNS(&opts)
 	s := &server{opts: opts}
-	if err := s.updateDNS(true); err != nil {
+	if err := s.applyDNSForEpoch(s.currentDNSEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	s.armLease()

@@ -31,30 +31,37 @@ import (
 )
 
 type fakeEngine struct {
-	mu          sync.Mutex
-	options     engine.Options
-	startErr    error
-	closeErr    error
-	selectErr   error
-	started     atomic.Bool
-	closed      atomic.Bool
-	selected    []string
-	relayStates map[string]string
-	viaRelay    map[string]bool
-	uplink      string
-	probeBudget chan time.Duration
-	latency     map[string]time.Duration
-	failTier    map[string]bool
-	block       bool // ProbeLatency waits for ctx
-	inProbe     atomic.Int32
-	resets      func()
+	mu            sync.Mutex
+	options       engine.Options
+	beforeStart   func()
+	startErr      error
+	closeErr      error
+	selectErr     error
+	started       atomic.Bool
+	closed        atomic.Bool
+	closeCalls    atomic.Int32
+	selected      []string
+	relayStates   map[string]string
+	viaRelay      map[string]bool
+	uplink        string
+	probeBudget   chan time.Duration
+	latency       map[string]time.Duration
+	failTier      map[string]bool
+	block         bool // ProbeLatency waits for ctx
+	inProbe       atomic.Int32
+	resets        func()
+	resetForSleep func(time.Duration) bool
 }
 
 func (e *fakeEngine) Start() error {
+	if e.beforeStart != nil {
+		e.beforeStart()
+	}
 	e.started.Store(e.startErr == nil)
 	return e.startErr
 }
 func (e *fakeEngine) Close() error {
+	e.closeCalls.Add(1)
 	e.closed.Store(true)
 	return e.closeErr
 }
@@ -72,7 +79,19 @@ func (e *fakeEngine) RelayState(tag string) string {
 	defer e.mu.Unlock()
 	return e.relayStates[tag]
 }
-func (e *fakeEngine) DefaultInterface() string { return e.uplink }
+func (e *fakeEngine) DefaultInterface() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.uplink
+}
+
+func (e *fakeEngine) ResetNetworkForSleep(slept time.Duration) bool {
+	if e.resetForSleep != nil {
+		return e.resetForSleep(slept)
+	}
+	return true
+}
+
 func (e *fakeEngine) ProbeLatency(ctx context.Context, tier string, _ bool) (bool, time.Duration, bool, error) {
 	if e.probeBudget != nil {
 		deadline, _ := ctx.Deadline()
@@ -110,6 +129,11 @@ type harness struct {
 func newHarness() *harness {
 	h := &harness{logs: logring.New(100)}
 	h.c = New(h.logs)
+	h.c.ipv6LossConfirm, h.c.ipv6GainStability = 0, 0
+	h.c.newSleepDetector = nil
+	h.c.trafficNow = time.Now
+	h.c.wakeResetDelay = 0
+	h.c.dnsReconcileRetryDelay = 5 * time.Millisecond
 	h.c.startTUNGuard = func() (io.Closer, error) { return testGuard(func() error { return nil }), nil }
 	h.c.newEngine = func(_ context.Context, o engine.Options) (engineAPI, error) {
 		h.mu.Lock()
@@ -350,39 +374,690 @@ func TestStartStopLifecycle(t *testing.T) {
 }
 
 func TestWatchIPv6ReportsChangesAndStops(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var available atomic.Bool
-	available.Store(true)
-	changes := make(chan bool, 2)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		watchIPv6(ctx, 5*time.Millisecond, false, available.Load, func(value bool) { changes <- value })
-	}()
-	select {
-	case got := <-changes:
-		if !got {
-			t.Fatal("expected IPv6 to appear")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := newHarness()
+		var available atomic.Bool
+		h.c.networkIPv6 = available.Load
+		h.c.ipv6Every = time.Second
+		s := &session{ctx: ctx}
+		h.c.current, h.c.owner = s, s
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.c.watchIPv6(s)
+		}()
+		synctest.Wait()
+		for _, want := range []bool{true, false} {
+			available.Store(want)
+			time.Sleep(h.c.ipv6Every)
+			synctest.Wait()
+			if got := h.c.Status().IPv6Available; got == nil || *got != want {
+				t.Fatalf("status IPv6 availability = %v, want %t", got, want)
+			}
 		}
-	case <-time.After(time.Second):
-		t.Fatal("IPv6 change was not reported")
-	}
-	available.Store(false)
-	select {
-	case got := <-changes:
-		if got {
-			t.Fatal("expected IPv6 to disappear")
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("watcher did not stop with its context")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("IPv6 removal was not reported")
-	}
-	cancel()
+	})
+}
+
+type queuedSleepDetector struct {
+	wakes  <-chan time.Duration
+	primed bool
+}
+
+func (*queuedSleepDetector) Supported() bool { return true }
+
+func (d *queuedSleepDetector) Check() (time.Duration, bool) {
+	var slept time.Duration
 	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("watcher did not stop with its context")
+	case slept = <-d.wakes:
+	default:
 	}
+	if !d.primed {
+		d.primed = true
+		return 0, false
+	}
+	return slept, slept > 0
+}
+
+func injectWake(c *Controller) chan<- time.Duration {
+	wakes := make(chan time.Duration, 1)
+	c.newSleepDetector = func() sleepDetector { return &queuedSleepDetector{wakes: wakes} }
+	return wakes
+}
+
+func TestWatchWakeRefreshesAutoAndManualSessions(t *testing.T) {
+	for _, tier := range []failover.Tier{failover.Auto, failover.Stealth} {
+		t.Run(string(tier), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				wakes := injectWake(h.c)
+				h.c.settings.SkipConnectProbe = true
+				var sleepOffset atomic.Int64
+				h.c.trafficNow = func() time.Time { return time.Now().Add(time.Duration(sleepOffset.Load())) }
+				var available atomic.Bool
+				h.c.networkIPv6 = available.Load
+				probes := make(chan time.Duration, 4)
+				var resets atomic.Int32
+				h.next = func(e *fakeEngine) {
+					e.uplink = "uplink0"
+					e.resetForSleep = func(slept time.Duration) bool {
+						if slept != time.Hour {
+							t.Errorf("reset after %s of sleep, want %s", slept, time.Hour)
+						}
+						resets.Add(1)
+						return true
+					}
+					e.probeBudget = probes
+				}
+				o := opts()
+				o.Tier, o.IPv6 = tier, false
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				if tier == failover.Auto {
+					h.engine(0).options.ObserveTraffic()
+					synctest.Wait()
+					if len(probes) != 1 {
+						t.Fatalf("initial traffic sent %d probes, want 1", len(probes))
+					}
+					<-probes
+				}
+				synctest.Wait()
+				sleepOffset.Store(int64(time.Hour))
+				// A route notification can arrive before the next wake poll.
+				h.engine(0).resets()
+				synctest.Wait()
+				if len(probes) != 0 {
+					t.Fatal("route change before the wake poll probed an idle session")
+				}
+				available.Store(true)
+				wakes <- time.Hour
+				time.Sleep(h.c.wakeEvery)
+				synctest.Wait()
+				if st := h.c.Status(); resets.Load() != 1 || st.IPv6Available == nil || !*st.IPv6Available || h.engineCount() != 1 {
+					t.Fatalf("wake: resets = %d, engines = %d, status = %+v", resets.Load(), h.engineCount(), st)
+				}
+				if !strings.Contains(h.messages(), "System woke after 1h0m0s; refreshing network connections") {
+					t.Fatal("missing wake event")
+				}
+				if len(probes) != 0 {
+					t.Fatal("wake treated pre-sleep traffic as recent")
+				}
+				if tier == failover.Auto {
+					h.engine(0).options.ObserveTraffic()
+					synctest.Wait()
+					if len(probes) != 1 {
+						t.Fatalf("first post-wake traffic sent %d probes, want 1", len(probes))
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestWatchWakeCoalescesNativeReset(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		didReset   bool
+		wantProbes int
+	}{
+		{"synthetic reset", true, 3},
+		{"native reset already ran", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				wakes := injectWake(h.c)
+				h.c.settings.SkipConnectProbe = true
+				h.c.networkIPv6 = func() bool { return false }
+				var sleepOffset atomic.Int64
+				h.c.trafficNow = func() time.Time { return time.Now().Add(time.Duration(sleepOffset.Load())) }
+				probes := make(chan time.Duration, 8)
+				var resetChecks atomic.Int32
+				h.next = func(e *fakeEngine) {
+					e.uplink = "en0"
+					e.probeBudget = probes
+					e.resetForSleep = func(time.Duration) bool {
+						resetChecks.Add(1)
+						return tc.didReset
+					}
+				}
+				if err := h.c.Start(opts()); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				instance := h.engine(0)
+				instance.options.ObserveTraffic()
+				synctest.Wait()
+				if len(probes) != 1 {
+					t.Fatalf("first traffic sent %d probes, want 1", len(probes))
+				}
+				<-probes
+				sleepOffset.Store(int64(time.Hour))
+				instance.options.ObserveTraffic() // Traffic can resume before the wake poll.
+				if !tc.didReset {
+					instance.resets()
+					synctest.Wait()
+					if len(probes) != 3 {
+						t.Fatalf("native reset sent %d probes, want 3", len(probes))
+					}
+					for range 3 {
+						<-probes
+					}
+				}
+				wakes <- time.Hour
+				time.Sleep(h.c.wakeEvery)
+				synctest.Wait()
+				if resetChecks.Load() != 1 || len(probes) != tc.wantProbes {
+					t.Fatalf("wake checked the engine %d times and sent %d probes, want 1 check and %d probes", resetChecks.Load(), len(probes), tc.wantProbes)
+				}
+			})
+		})
+	}
+}
+
+func TestWatchWakeDetectsSleepBeforeFirstPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		wakes := injectWake(h.c)
+		h.c.hostHasIPv4Default = nil
+		h.c.networkIPv6 = func() bool { return false }
+		reset := make(chan time.Duration, 1)
+		h.next = func(e *fakeEngine) {
+			e.resetForSleep = func(slept time.Duration) bool {
+				reset <- slept
+				return true
+			}
+		}
+		if err := h.c.Start(opts()); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		wakes <- time.Minute
+		synctest.Wait()
+		time.Sleep(h.c.wakeEvery)
+		synctest.Wait()
+		select {
+		case slept := <-reset:
+			if slept != time.Minute {
+				t.Fatalf("reported %s of sleep, want %s", slept, time.Minute)
+			}
+		default:
+			t.Fatal("first poll missed the sleep immediately after Start")
+		}
+	})
+}
+
+func TestWatchWakeLetsNativeResetSettle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		wakes := injectWake(h.c)
+		h.c.wakeResetDelay = 1200 * time.Millisecond
+		h.c.networkIPv6 = func() bool { return false }
+		var nativeReset atomic.Bool
+		var syntheticResets atomic.Int32
+		checks := make(chan time.Duration, 1)
+		h.next = func(e *fakeEngine) {
+			e.uplink = "en0"
+			e.resetForSleep = func(slept time.Duration) bool {
+				checks <- slept
+				if nativeReset.Load() {
+					return false
+				}
+				syntheticResets.Add(1)
+				return true
+			}
+		}
+		if err := h.c.Start(opts()); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		wakes <- time.Minute
+		time.Sleep(h.c.wakeEvery + time.Second)
+		synctest.Wait()
+		if len(checks) != 0 {
+			t.Fatal("checked for a synthetic reset before the native debounce settled")
+		}
+		nativeReset.Store(true)
+		h.engine(0).resets()
+		time.Sleep(h.c.wakeResetDelay - time.Second)
+		synctest.Wait()
+		select {
+		case slept := <-checks:
+			if slept != time.Minute+h.c.wakeResetDelay || syntheticResets.Load() != 0 {
+				t.Fatalf("wake reset window = %s, synthetic resets = %d", slept, syntheticResets.Load())
+			}
+		default:
+			t.Fatal("wake did not check for a reset after the settle delay")
+		}
+	})
+}
+
+func TestWakeAndNetworkChangeReconcileDNSWithoutRebuild(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		tun            bool
+		withReady      bool
+		wake           bool
+		failedAttempts int32
+		wantReady      int32
+	}{
+		{"wake", true, true, true, 0, 2},
+		{"native change", true, true, false, 0, 2},
+		{"transient failure", true, true, false, 2, 4},
+		{"proxy", false, true, false, 0, 1},
+		{"no readiness callback", true, false, true, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				wakes := injectWake(h.c)
+				h.c.networkIPv6 = func() bool { return true }
+				h.next = func(e *fakeEngine) { e.uplink = "en0" }
+				var readyCalls, guardStarts atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					guardStarts.Add(1)
+					return testGuard(func() error { return nil }), nil
+				}
+				var ready func() error
+				if tc.withReady {
+					ready = func() error {
+						if calls := readyCalls.Add(1); calls > 1 && calls <= 1+tc.failedAttempts {
+							return errors.New("DNS service changed while arming")
+						}
+						return nil
+					}
+				}
+				o := opts()
+				o.TUN = tc.tun
+				if err := h.c.StartWithReady(o, ready); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				if tc.wake {
+					wakes <- time.Minute
+					time.Sleep(h.c.wakeEvery)
+				} else {
+					h.engine(0).resets()
+				}
+				synctest.Wait()
+				for retry := range tc.failedAttempts {
+					if st := h.c.Status(); readyCalls.Load() != 2+retry || st.State != StateOn || st.Guarded {
+						t.Fatalf("before retry %d: readiness calls = %d, status = %+v", retry+1, readyCalls.Load(), st)
+					}
+					time.Sleep(h.c.dnsReconcileRetryDelay)
+					synctest.Wait()
+				}
+				if st := h.c.Status(); readyCalls.Load() != tc.wantReady || h.engineCount() != 1 || guardStarts.Load() != 0 || st.Guarded || st.State != StateOn {
+					t.Fatalf("readiness calls = %d, engines = %d, status = %+v", readyCalls.Load(), h.engineCount(), st)
+				}
+				if warnings := strings.Count(h.messages(), "Could not update system DNS after network change: DNS service changed while arming"); warnings != int(tc.failedAttempts) {
+					t.Fatalf("DNS warnings = %d, want %d", warnings, tc.failedAttempts)
+				}
+			})
+		})
+	}
+}
+
+func TestDNSReconcileFailureEntersGuardedRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.guardedRetrySchedule = []time.Duration{time.Second, time.Second}
+		var readyCalls, guardCloses atomic.Int32
+		var dnsUnavailable atomic.Bool
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			if h.engine(0).closed.Load() {
+				t.Error("DNS reconciliation closed live capture before installing the guard")
+			}
+			return testGuard(func() error { guardCloses.Add(1); return nil }), nil
+		}
+		o := opts()
+		o.TUN, o.Tier = true, failover.Stealth
+		if err := h.c.StartWithReady(o, func() error {
+			if readyCalls.Add(1) > 4 && !h.c.Status().Guarded {
+				t.Error("guarded retry checked readiness without protection")
+			}
+			if dnsUnavailable.Load() {
+				return errors.New("could not arm the new DNS service")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		since := *h.c.Status().ConnectedSince
+		dnsUnavailable.Store(true)
+		h.engine(0).resets()
+		synctest.Wait()
+		time.Sleep(2 * h.c.dnsReconcileRetryDelay)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 4 || h.engineCount() != 1 || h.engine(0).closeCalls.Load() != 1 ||
+			st.State != StateError || !st.Guarded || !st.TUNIPv6 || st.ConnectedSince != nil || guardCloses.Load() != 0 ||
+			!strings.Contains(st.LastError, "Network traffic is paused") {
+			t.Fatalf("persistent DNS failure: readiness calls = %d, guard closes = %d, status = %+v", readyCalls.Load(), guardCloses.Load(), st)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 5 || guardCloses.Load() != 0 || !st.Guarded || st.State != StateError {
+			t.Fatalf("failed guarded retry: readiness calls = %d, guard closes = %d, status = %+v", readyCalls.Load(), guardCloses.Load(), st)
+		}
+		dnsUnavailable.Store(false)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 6 || h.engineCount() != 3 || guardCloses.Load() != 1 || st.Guarded || st.State != StateOn ||
+			st.Profile != o.Profile.Name || st.TierPreference != string(o.Tier) || st.ConnectedSince == nil || !st.ConnectedSince.Equal(since) {
+			t.Fatalf("recovered DNS: readiness calls = %d, guard closes = %d, status = %+v", readyCalls.Load(), guardCloses.Load(), st)
+		}
+	})
+}
+
+func TestDNSReconcileRetryDelayCancelsOnStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.dnsReconcileRetryDelay = time.Hour
+		o := opts()
+		o.TUN = true
+		var readyCalls atomic.Int32
+		if err := h.c.StartWithReady(o, func() error {
+			if readyCalls.Add(1) > 1 {
+				return errors.New("fixture DNS failure")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		h.engine(0).resets()
+		synctest.Wait()
+		if readyCalls.Load() != 2 {
+			t.Fatal("DNS reconciliation did not begin")
+		}
+		before := time.Now()
+		if err := h.c.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(before); elapsed != 0 {
+			t.Fatalf("Stop waited %s for DNS retry delay", elapsed)
+		}
+		time.Sleep(2 * h.c.dnsReconcileRetryDelay)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 2 || h.engineCount() != 1 || st.State != StateOff || st.Guarded {
+			t.Fatalf("DNS work continued after Stop: readiness calls = %d, status = %+v", readyCalls.Load(), st)
+		}
+	})
+}
+
+func TestNetworkChangeCoalescesDNSReconciliations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return true }
+		o := opts()
+		o.TUN = true
+		var readyCalls atomic.Int32
+		release := make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		if err := h.c.StartWithReady(o, func() error {
+			if readyCalls.Add(1) == 2 {
+				<-release
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		defer finish()
+		instance := h.engine(0)
+		instance.resets()
+		synctest.Wait()
+		if readyCalls.Load() != 2 {
+			t.Fatal("network change did not start reconciliation")
+		}
+		for range 5 {
+			instance.resets()
+		}
+		synctest.Wait()
+		if readyCalls.Load() != 2 {
+			t.Fatal("network changes started concurrent DNS reconciliations")
+		}
+		finish()
+		synctest.Wait()
+		if readyCalls.Load() != 3 || h.engineCount() != 1 {
+			t.Fatalf("coalesced DNS changes ran %d readiness calls on %d engines", readyCalls.Load(), h.engineCount())
+		}
+	})
+}
+
+func TestWakeDoesNotDeadlockWithSessionClose(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		close func(*Controller) error
+		state string
+	}{
+		{"stop", (*Controller).Stop, StateOff},
+		{"replace", func(c *Controller) error { return c.SetMode(config.Global) }, StateOn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness()
+			wakes := injectWake(h.c)
+			h.c.wakeEvery = time.Millisecond
+			h.c.networkIPv6 = func() bool { return false }
+			resetStarted, resetContinue := make(chan struct{}), make(chan struct{})
+			resumeReset := sync.OnceFunc(func() { close(resetContinue) })
+			defer resumeReset()
+			h.next = func(e *fakeEngine) {
+				e.resetForSleep = func(time.Duration) bool {
+					close(resetStarted)
+					<-resetContinue
+					if e.closed.Load() {
+						t.Error("engine closed while network reset was running")
+					}
+					return true
+				}
+			}
+			if err := h.c.Start(opts()); err != nil {
+				t.Fatal(err)
+			}
+			s := h.c.current
+			wakes <- time.Hour
+			select {
+			case <-resetStarted:
+			case <-time.After(time.Second):
+				t.Fatal("watcher did not reset the engine")
+			}
+			done := make(chan error, 1)
+			go func() { done <- tc.close(h.c) }()
+			select {
+			case <-s.ctx.Done():
+			case <-time.After(time.Second):
+				t.Fatal("closing the session did not cancel its context")
+			}
+			resumeReset()
+			select {
+			case err := <-done:
+				defer h.c.Stop()
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("wake handler and controller lifecycle operation deadlocked")
+			}
+			if !h.engine(0).closed.Load() || h.c.Status().State != tc.state {
+				t.Fatalf("session did not close: %+v", h.c.Status())
+			}
+		})
+	}
+}
+
+func TestWakeRecoversStrandedDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		initialUplink string
+		initialRoute  bool
+		changeDelay   time.Duration
+		uplink        string
+		hasRoute      bool
+		wantEngines   int
+	}{
+		{"monitor loses uplink after wake", "en0", true, time.Second, "", true, 2},
+		{"DHCP restores default after the initial delay", "", false, 4 * time.Second, "", true, 2},
+		{"monitor recovers during delay", "", true, time.Second, "en0", true, 1},
+		{"host stays offline", "", false, 4 * time.Second, "", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				wakes := injectWake(h.c)
+				h.c.wakeEvery = time.Second
+				h.c.networkIPv6 = func() bool { return true }
+				var hasRoute atomic.Bool
+				hasRoute.Store(tc.initialRoute)
+				var hostChecks atomic.Int32
+				h.c.hostHasIPv4Default = func() bool { hostChecks.Add(1); return hasRoute.Load() }
+				h.next = func(e *fakeEngine) {
+					e.uplink = tc.initialUplink
+					if len(h.engines) > 0 {
+						e.uplink = "en0"
+					}
+				}
+				o := opts()
+				o.TUN, o.Tier = true, failover.Fast
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				advance := func(d time.Duration) {
+					time.Sleep(d)
+					synctest.Wait()
+				}
+				wakes <- time.Minute
+				advance(h.c.wakeEvery + tc.changeDelay)
+				if h.engineCount() != 1 {
+					t.Fatal("rebuilt before the monitor or host route changed")
+				}
+				if tc.initialUplink != "" && hostChecks.Load() != 0 {
+					t.Fatal("polled host routes while the monitor still had a default interface")
+				}
+				instance := h.engine(0)
+				instance.mu.Lock()
+				instance.uplink = tc.uplink
+				instance.mu.Unlock()
+				hasRoute.Store(tc.hasRoute)
+				advance(h.c.wakeEvery) // First poll after the monitor or DHCP changes.
+				advance(h.c.strandedDefaultDelay - h.c.wakeEvery)
+				if h.engineCount() != 1 {
+					t.Fatal("rebuilt before the restored host route had been observed for the full delay")
+				}
+				advance(h.c.wakeEvery)
+				if st := h.c.Status(); h.engineCount() != tc.wantEngines || st.State != StateOn || st.Guarded {
+					t.Fatalf("after reconciliation: got %d engines, want %d, status = %+v", h.engineCount(), tc.wantEngines, st)
+				}
+				advance(2 * h.c.strandedDefaultDelay)
+				if h.engineCount() != tc.wantEngines {
+					t.Fatal("rebuild did not stop after reconciliation settled")
+				}
+			})
+		})
+	}
+}
+
+func TestWakeStrandedDefaultRebuildsOncePerEventWithoutProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		wakes := injectWake(h.c)
+		h.c.wakeEvery = 2 * time.Second
+		h.c.strandedDefaultDelay = time.Second
+		var hostRoute atomic.Bool
+		hostRoute.Store(true)
+		h.c.hostHasIPv4Default = hostRoute.Load
+		h.c.networkIPv6 = func() bool { return false }
+		probes := make(chan time.Duration, 8)
+		h.next = func(e *fakeEngine) { e.probeBudget = probes }
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		advance := func(d time.Duration) {
+			time.Sleep(d)
+			synctest.Wait()
+		}
+		check := func(wantEngines int) {
+			t.Helper()
+			if h.engineCount() != wantEngines || len(probes) != 1 {
+				t.Fatalf("got %d engines and %d probes, want %d engines and only the foreground connect probe", h.engineCount(), len(probes), wantEngines)
+			}
+		}
+		advance(time.Minute)
+		check(1)
+		wakes <- time.Minute
+		advance(2 * h.c.strandedDefaultDelay)
+		check(2)
+		advance(2 * time.Minute)
+		check(2)
+		wakes <- time.Minute
+		advance(2 * h.c.strandedDefaultDelay)
+		check(3)
+		hostRoute.Store(false)
+		advance(h.c.strandedDefaultDelay)
+		check(3)
+		hostRoute.Store(true)
+		advance(2 * h.c.strandedDefaultDelay)
+		check(4)
+		advance(time.Minute)
+		check(4)
+	})
+}
+
+func TestWakeKeepsStrandedRecoveryAcrossIPv6Rebuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		wakes := injectWake(h.c)
+		h.c.wakeEvery = time.Second
+		h.c.strandedDefaultDelay = 2 * time.Second
+		h.c.hostHasIPv4Default = func() bool { return true }
+		var available atomic.Bool
+		h.c.networkIPv6 = available.Load
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		available.Store(true)
+		wakes <- time.Minute
+		time.Sleep(h.c.wakeEvery)
+		synctest.Wait()
+		if h.engineCount() != 2 || !engineHasIPv6(h.engine(1)) {
+			t.Fatal("wake did not rebuild for the IPv6 change")
+		}
+		time.Sleep(h.c.wakeEvery + h.c.strandedDefaultDelay)
+		synctest.Wait()
+		if h.engineCount() != 3 {
+			t.Fatal("IPv6 replacement lost the pending wake recovery")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if h.engineCount() != 3 {
+			t.Fatal("the same wake triggered another stranded rebuild")
+		}
+	})
 }
 
 func TestBytesAndRates(t *testing.T) {
@@ -855,6 +1530,636 @@ func TestTUNApplyDNSFailureKeepsGuardUntilReady(t *testing.T) {
 	}
 }
 
+func TestGuardedRetryRecoversTUN(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		var available atomic.Bool
+		available.Store(true)
+		h.c.networkIPv6 = available.Load
+		h.c.guardedRetrySchedule = []time.Duration{time.Second, 2 * time.Second, 3 * time.Second}
+		probes := make(chan time.Duration, 8)
+		h.next = func(e *fakeEngine) { e.probeBudget = probes }
+		var guardCloses, stopped, readyCalls atomic.Int32
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			return testGuard(func() error { guardCloses.Add(1); return nil }), nil
+		}
+		h.c.SetOnStopped(func() { stopped.Add(1) })
+		o := opts()
+		o.TUN = true
+		if err := h.c.StartWithReady(o, func() error {
+			calls := readyCalls.Add(1)
+			if calls > 1 && (guardCloses.Load() != 0 || !h.c.Status().Guarded) {
+				t.Error("TUN guard was released before readiness")
+			}
+			if calls >= 2 && calls <= 4 {
+				return errors.New("DNS is temporarily unavailable")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		since := *h.c.Status().ConnectedSince
+		h.engine(0).options.CountBytes(41, 59)
+		if err := h.c.SetMode(config.Global); err == nil || readyCalls.Load() != 3 {
+			t.Fatalf("replacement and rollback: ready calls = %d, err = %v", readyCalls.Load(), err)
+		}
+		available.Store(false)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 4 || guardCloses.Load() != 0 || stopped.Load() != 0 ||
+			st.State != StateError || !st.Guarded || !st.TUNIPv6 || !strings.Contains(st.LastError, "Network traffic is paused") {
+			t.Fatalf("first retry: ready = %d, guard closes = %d, stopped = %d, status = %+v", readyCalls.Load(), guardCloses.Load(), stopped.Load(), st)
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 5 || guardCloses.Load() != 1 || stopped.Load() != 0 || st.State != StateOn || st.Guarded ||
+			st.LastError != "" || st.Mode != config.Smart || st.ConnectedSince == nil || !st.ConnectedSince.Equal(since) ||
+			st.IPv6Available == nil || *st.IPv6Available || engineHasIPv6(h.engine(4)) {
+			t.Fatalf("second retry: ready = %d, guard closes = %d, stopped = %d, status = %+v", readyCalls.Load(), guardCloses.Load(), stopped.Load(), st)
+		}
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); h.engineCount() != 5 || len(probes) != 1 || st.UpBytes != 41 || st.DownBytes != 59 {
+			t.Fatalf("after recovery: %d engines, %d probes, status = %+v", h.engineCount(), len(probes), st)
+		}
+		h.c.mu.Lock()
+		ctx := h.c.current.ctx
+		h.c.mu.Unlock()
+		if ctx.Err() != nil {
+			t.Fatal("committed session inherited startup cancellation")
+		}
+	})
+}
+
+func TestGuardedRetryCancellationAndExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  func(*harness, Options) error
+		engines int
+		state   string
+	}{
+		{"stop", func(h *harness, _ Options) error { return h.c.Stop() }, 4, StateOff},
+		{"restart", func(h *harness, o Options) error { h.next = nil; return h.c.Start(o) }, 5, StateOn},
+		{"exhausted", nil, 5, StateError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				h.c.networkIPv6 = func() bool { return false }
+				h.c.guardedRetrySchedule = []time.Duration{time.Second, 2 * time.Second}
+				var guardCloses, stopped atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					return testGuard(func() error { guardCloses.Add(1); return nil }), nil
+				}
+				h.c.SetOnStopped(func() { stopped.Add(1) })
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				h.next = func(e *fakeEngine) { e.startErr = errors.New("engine unavailable") }
+				if err := h.c.SetMode(config.Global); err == nil {
+					t.Fatal("expected rebuild and rollback to fail")
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if h.engineCount() != 4 || guardCloses.Load() != 0 || !h.c.Status().Guarded {
+					t.Fatal("first unsuccessful retry lost protection")
+				}
+				if tc.action != nil {
+					if err := tc.action(h, o); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				st := h.c.Status()
+				if h.engineCount() != tc.engines || st.State != tc.state || stopped.Load() != 0 {
+					t.Fatalf("got %d engines, stopped = %d, status = %+v", h.engineCount(), stopped.Load(), st)
+				}
+				if tc.state == StateError {
+					if guardCloses.Load() != 0 || !st.Guarded || !st.TUNIPv6 || !strings.Contains(st.LastError, "Network traffic is paused") {
+						t.Fatalf("exhausted retries lost protection: guard closes = %d, status = %+v", guardCloses.Load(), st)
+					}
+				} else if guardCloses.Load() != 1 || st.Guarded {
+					t.Fatalf("guard closes = %d, status = %+v", guardCloses.Load(), st)
+				}
+			})
+		})
+	}
+}
+
+func TestGuardedRetryAfterFailedStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.guardedRetrySchedule = []time.Duration{time.Second}
+		o := opts()
+		o.TUN = true
+		var readyCalls atomic.Int32
+		if err := h.c.StartWithReady(o, func() error { readyCalls.Add(1); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		o.Mode = config.Global
+		if err := h.c.StartWithReady(o, func() error { return errors.New("could not set DNS") }); err == nil || !h.c.Status().Guarded {
+			t.Fatalf("failed Start returned %v, status = %+v", err, h.c.Status())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 2 || st.State != StateOn || st.Mode != config.Smart || st.Guarded {
+			t.Fatalf("retry after Start: ready = %d, status = %+v", readyCalls.Load(), st)
+		}
+	})
+}
+
+func TestGuardedRetryPreservesProfileAfterFailedSupersedingStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.guardedRetrySchedule = []time.Duration{time.Second}
+		previous := opts()
+		previous.TUN, previous.Tier = true, failover.Stealth
+		var previousCalls atomic.Int32
+		if err := h.c.StartWithReady(previous, func() error { previousCalls.Add(1); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		since := *h.c.Status().ConnectedSince
+		failNextEngineStarts(h, 3)
+		if err := h.c.SetMode(config.Global); err == nil || !h.c.Status().Guarded {
+			t.Fatalf("original replacement = %v, status = %+v", err, h.c.Status())
+		}
+		next := previous
+		next.Profile.Name, next.Profile.Host, next.Tier = "rejected profile", "rejected.example", failover.Fast
+		var rejectedCalls atomic.Int32
+		if err := h.c.StartWithReady(next, func() error { rejectedCalls.Add(1); return nil }); err == nil || !h.c.Status().Guarded {
+			t.Fatalf("superseding start = %v, status = %+v", err, h.c.Status())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); st.State != StateOn || st.Guarded || st.Profile != previous.Profile.Name ||
+			st.Server != previous.Profile.Host || st.TierPreference != string(previous.Tier) ||
+			st.ConnectedSince == nil || !st.ConnectedSince.Equal(since) || previousCalls.Load() != 2 || rejectedCalls.Load() != 0 {
+			t.Fatalf("retry changed the recovery target: original readiness = %d, rejected readiness = %d, status = %+v",
+				previousCalls.Load(), rejectedCalls.Load(), st)
+		}
+	})
+}
+
+func failNextEngineStarts(h *harness, count int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.next = func(e *fakeEngine) {
+		if count > 0 {
+			count--
+			e.startErr = errors.New("engine temporarily unavailable")
+		}
+	}
+}
+
+func TestGuardedRetryRejectsLiveEdits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.guardedRetrySchedule = []time.Duration{time.Second}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		failNextEngineStarts(h, 2)
+		if err := h.c.SetMode(config.Global); err == nil || !h.c.Status().Guarded {
+			t.Fatalf("rebuild = %v, status = %+v", err, h.c.Status())
+		}
+		h.c.mu.Lock()
+		timer, gen := h.c.guardedRetryTimer, h.c.guardedRetryGen
+		h.c.mu.Unlock()
+		next := o
+		next.Mode, next.Tier, next.Profile.Name = config.Global, failover.Stealth, "new profile"
+		for _, edit := range []struct {
+			name string
+			call func() error
+		}{
+			{"SetMode", func() error { return h.c.SetMode(next.Mode) }},
+			{"SetTier", func() error { return h.c.SetTier(string(next.Tier)) }},
+			{"ApplyWithReady", func() error {
+				return h.c.ApplyWithReady(next, func() error {
+					t.Error("rejected edit installed its readiness callback")
+					return nil
+				})
+			}},
+		} {
+			if err := edit.call(); !errors.Is(err, errGuardedPaused) {
+				t.Errorf("guarded %s returned %v, want %v", edit.name, err, errGuardedPaused)
+			}
+		}
+		h.c.mu.Lock()
+		sameRetry := timer != nil && timer == h.c.guardedRetryTimer && gen == h.c.guardedRetryGen
+		h.c.mu.Unlock()
+		if !sameRetry || h.engineCount() != 3 || !h.c.Status().Guarded {
+			t.Fatal("live edit disturbed the pending retry")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); st.State != StateOn || st.Guarded || st.Mode != config.Smart ||
+			st.TierPreference != string(failover.Auto) || st.Profile != o.Profile.Name || h.engineCount() != 4 {
+			t.Fatalf("retry did not restore the previous session: %+v", st)
+		}
+	})
+}
+
+func TestApplyWithReadyRetainsPreviousCallbackOnFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		rollbackSucceeds bool
+	}{
+		{"guarded retry", false},
+		{"successful rollback", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				h.c.networkIPv6 = func() bool { return false }
+				h.c.guardedRetrySchedule = []time.Duration{time.Second}
+				o := opts()
+				o.TUN = true
+				var previousCalls, newCalls atomic.Int32
+				if err := h.c.StartWithReady(o, func() error {
+					if previousCalls.Add(1) == 2 && !tc.rollbackSucceeds {
+						return errors.New("previous readiness temporarily failed")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				o.Mode = config.Global
+				failure := errors.New("new readiness failed")
+				err := h.c.ApplyWithReady(o, func() error {
+					newCalls.Add(1)
+					return failure
+				})
+				if !errors.Is(err, failure) || newCalls.Load() != 1 || previousCalls.Load() != 2 {
+					t.Fatalf("failed apply returned %v after %d new and %d previous readiness calls", err, newCalls.Load(), previousCalls.Load())
+				}
+				st := h.c.Status()
+				wantMode := config.Smart
+				if tc.rollbackSucceeds {
+					if st.State != StateOn || st.Guarded || st.Mode != config.Smart {
+						t.Fatalf("rollback status = %+v", st)
+					}
+					if err := h.c.SetMode(config.Global); err != nil {
+						t.Fatal(err)
+					}
+					wantMode = config.Global
+				} else {
+					if st.State != StateError || !st.Guarded {
+						t.Fatalf("failed rollback status = %+v", st)
+					}
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				if st := h.c.Status(); previousCalls.Load() != 3 || newCalls.Load() != 1 ||
+					st.State != StateOn || st.Guarded || st.Mode != wantMode {
+					t.Fatalf("after rebuild: previous readiness calls = %d, new calls = %d, status = %+v", previousCalls.Load(), newCalls.Load(), st)
+				}
+			})
+		})
+	}
+}
+
+func TestGuardedRetryUsesFirstReadinessCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.guardedRetrySchedule = []time.Duration{time.Second, time.Second}
+		var readyCalls, guardCloses atomic.Int32
+		var readySucceeded atomic.Bool
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			return testGuard(func() error { guardCloses.Add(1); return nil }), nil
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		o.Mode = config.Global
+		failure := errors.New("DNS readiness failed")
+		err := h.c.ApplyWithReady(o, func() error {
+			readyCalls.Add(1)
+			if !readySucceeded.Load() {
+				return failure
+			}
+			return nil
+		})
+		if !errors.Is(err, failure) || readyCalls.Load() != 2 || !h.c.Status().Guarded {
+			t.Fatalf("apply or rollback skipped readiness: err = %v, calls = %d, status = %+v", err, readyCalls.Load(), h.c.Status())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 3 || guardCloses.Load() != 0 || st.State != StateError || !st.Guarded {
+			t.Fatalf("failed retry lost protection: readiness = %d, guard closes = %d, status = %+v", readyCalls.Load(), guardCloses.Load(), st)
+		}
+		readySucceeded.Store(true)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if st := h.c.Status(); readyCalls.Load() != 4 || guardCloses.Load() != 1 || st.State != StateOn || st.Guarded || st.Mode != config.Smart {
+			t.Fatalf("successful retry did not commit: readiness = %d, guard closes = %d, status = %+v", readyCalls.Load(), guardCloses.Load(), st)
+		}
+		h.engine(4).resets()
+		synctest.Wait()
+		if readyCalls.Load() != 5 {
+			t.Fatal("recovered session did not retain the required readiness callback")
+		}
+	})
+}
+
+func TestGuardedRetryConstructionCanBeSuperseded(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reconnect bool
+		state     string
+	}{
+		{"stop", false, StateOff},
+		{"reconnect", true, StateOn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				h.c.networkIPv6 = func() bool { return false }
+				h.c.guardedRetrySchedule = []time.Duration{time.Second}
+				var guardCloses, factoryCalls atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					return testGuard(func() error { guardCloses.Add(1); return nil }), nil
+				}
+				entered := make(chan context.Context, 1)
+				orphan := make(chan *fakeEngine, 1)
+				release := make(chan struct{})
+				finishFactory := sync.OnceFunc(func() { close(release) })
+				newEngine := h.c.newEngine
+				h.c.newEngine = func(ctx context.Context, opts engine.Options) (engineAPI, error) {
+					if factoryCalls.Add(1) != 4 {
+						return newEngine(ctx, opts)
+					}
+					entered <- ctx
+					<-release
+					instance, err := newEngine(ctx, opts)
+					if err == nil {
+						orphan <- instance.(*fakeEngine)
+					}
+					return instance, err
+				}
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				defer finishFactory()
+				failNextEngineStarts(h, 2)
+				if err := h.c.SetMode(config.Global); err == nil || !h.c.Status().Guarded {
+					t.Fatalf("rebuild = %v, status = %+v", err, h.c.Status())
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				var ctx context.Context
+				select {
+				case ctx = <-entered:
+				default:
+					t.Fatal("guarded retry did not reach engine construction")
+				}
+				o.Profile.Name = "manual reconnect"
+				done := make(chan error, 1)
+				go func() {
+					if tc.reconnect {
+						done <- h.c.Start(o)
+					} else {
+						done <- h.c.Stop()
+					}
+				}()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-deadline.C:
+					t.Fatal("lifecycle operation waited for the blocked factory")
+				}
+				synctest.Wait()
+				if ctx.Err() != context.Canceled {
+					t.Fatal("engine factory context stayed live after cancellation")
+				}
+				check := func() {
+					t.Helper()
+					if st := h.c.Status(); st.State != tc.state || st.Guarded || st.TUNIPv6 != tc.reconnect || guardCloses.Load() != 1 ||
+						(tc.reconnect && st.Profile != o.Profile.Name) {
+						t.Fatalf("guard closes = %d, status = %+v", guardCloses.Load(), st)
+					}
+				}
+				check()
+				finishFactory()
+				synctest.Wait()
+				select {
+				case e := <-orphan:
+					if e.started.Load() || e.closeCalls.Load() != 1 {
+						t.Fatalf("superseded candidate started = %t, closes = %d", e.started.Load(), e.closeCalls.Load())
+					}
+				default:
+					t.Fatal("blocked factory did not return its engine")
+				}
+				check()
+			})
+		})
+	}
+}
+
+func TestGuardedRetryRouteInstallationIsFencedAgainstStop(t *testing.T) {
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.guardedRetrySchedule = []time.Duration{time.Second}
+		var factoryCalls, guardCloses atomic.Int32
+		var routesInstalled, engineClosedBeforeGuard atomic.Bool
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			return testGuard(func() error {
+				engineClosedBeforeGuard.Store(routesInstalled.Load() && h.engine(3).closed.Load())
+				guardCloses.Add(1)
+				return nil
+			}), nil
+		}
+		entered := make(chan context.Context, 1)
+		release := make(chan struct{})
+		finishStart := sync.OnceFunc(func() { close(release) })
+		newEngine := h.c.newEngine
+		h.c.newEngine = func(ctx context.Context, opts engine.Options) (engineAPI, error) {
+			instance, err := newEngine(ctx, opts)
+			if err == nil && factoryCalls.Add(1) == 4 {
+				instance.(*fakeEngine).beforeStart = func() {
+					entered <- ctx
+					<-release
+					routesInstalled.Store(true)
+				}
+			}
+			return instance, err
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		defer finishStart()
+		failNextEngineStarts(h, 2)
+		if err := h.c.SetMode(config.Global); err == nil || !h.c.Status().Guarded {
+			t.Fatalf("rebuild = %v, status = %+v", err, h.c.Status())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		var ctx context.Context
+		select {
+		case ctx = <-entered:
+		default:
+			t.Fatal("guarded retry did not reach route installation")
+		}
+		if h.c.mu.TryLock() {
+			h.c.mu.Unlock()
+			t.Fatal("route installation ran outside the lifecycle lock")
+		}
+		done := make(chan error, 1)
+		go func() { done <- h.c.Stop() }()
+		select {
+		case <-ctx.Done():
+		case <-deadline.C:
+			t.Fatal("Stop did not cancel startup before waiting for the lock")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Stop returned %v while route installation was blocked", err)
+		default:
+		}
+		if st := h.c.Status(); st.State != StateConnecting || !st.Guarded || guardCloses.Load() != 0 {
+			t.Fatalf("Stop released protection during route installation: %+v", st)
+		}
+		finishStart()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline.C:
+			t.Fatal("Stop did not finish after route installation")
+		}
+		synctest.Wait()
+		if st := h.c.Status(); st.State != StateOff || st.Guarded || !engineClosedBeforeGuard.Load() || guardCloses.Load() != 1 ||
+			h.engine(3).closeCalls.Load() != 1 {
+			t.Fatalf("Stop did not fence startup and cleanup: guard closes = %d, engine closed before guard = %t, status = %+v",
+				guardCloses.Load(), engineClosedBeforeGuard.Load(), st)
+		}
+	})
+}
+
+func TestGuardedRetryReadinessCanBeSuperseded(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reconnect bool
+		state     string
+		engines   int
+	}{
+		{"stop", false, StateOff, 4},
+		{"reconnect", true, StateOn, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// This timer runs outside the bubble so mutex contention cannot stop it.
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				h.c.networkIPv6 = func() bool { return false }
+				h.c.guardedRetrySchedule = []time.Duration{time.Second, time.Second}
+				var readyCalls, guardCloses atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					return testGuard(func() error { guardCloses.Add(1); return nil }), nil
+				}
+				entered, release := make(chan struct{}), make(chan struct{})
+				finishReady := sync.OnceFunc(func() { close(release) })
+				o := opts()
+				o.TUN = true
+				if err := h.c.StartWithReady(o, func() error {
+					if readyCalls.Add(1) == 2 {
+						close(entered)
+						<-release
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				defer finishReady()
+				failNextEngineStarts(h, 2)
+				if err := h.c.SetMode(config.Global); err == nil || !h.c.Status().Guarded {
+					t.Fatalf("rebuild = %v, status = %+v", err, h.c.Status())
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				select {
+				case <-entered:
+				default:
+					t.Fatal("guarded retry did not start readiness")
+				}
+				retry := h.engine(3)
+				if st := h.c.Status(); !st.Guarded || !st.TUNIPv6 || st.State != StateConnecting || guardCloses.Load() != 0 {
+					t.Fatalf("readiness in progress lost protection: %+v", st)
+				}
+				o.Profile.Name = "manual reconnect"
+				done := make(chan error, 1)
+				go func() {
+					if tc.reconnect {
+						done <- h.c.StartWithReady(o, func() error {
+							if !h.c.Status().Guarded || retry.closeCalls.Load() != 1 {
+								t.Error("manual reconnect reached readiness before closing the retry under guard")
+							}
+							return nil
+						})
+					} else {
+						done <- h.c.Stop()
+					}
+				}()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-deadline.C:
+					t.Fatal("lifecycle operation waited for the blocked retry readiness callback")
+				}
+				check := func() {
+					st := h.c.Status()
+					if retry.closeCalls.Load() != 1 || guardCloses.Load() != 1 || h.engineCount() != tc.engines ||
+						st.State != tc.state || st.Guarded || st.TUNIPv6 != tc.reconnect ||
+						(tc.reconnect && st.Profile != o.Profile.Name) {
+						t.Fatalf("retry closes = %d, guard closes = %d, engines = %d, status = %+v",
+							retry.closeCalls.Load(), guardCloses.Load(), h.engineCount(), st)
+					}
+				}
+				check()
+				finishReady()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				check()
+			})
+		})
+	}
+}
+
 func TestUnchangedTUNApplyKeepsEngineOnDNSFailure(t *testing.T) {
 	h := newHarness()
 	o := opts()
@@ -1243,6 +2548,127 @@ func TestIPv6FollowsTheNetwork(t *testing.T) {
 	if body, _ := json.Marshal(h.c.Status()); !strings.Contains(string(body), `"ipv6Available":true`) {
 		t.Fatalf("status JSON %s", body)
 	}
+}
+
+func TestIPv6DisabledFollowsNetworkWithoutRebuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		var available atomic.Bool
+		available.Store(true)
+		h.c.networkIPv6 = available.Load
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			t.Error("IPv6 availability installed a TUN guard with IPv6 disabled")
+			return testGuard(func() error { return nil }), nil
+		}
+		o := opts()
+		o.TUN, o.IPv6 = true, false
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		original := h.engine(0)
+		for _, tc := range []struct {
+			available bool
+			message   string
+		}{
+			{false, "This network has no IPv6; Pipe uses IPv4."},
+			{true, "This network has IPv6 again."},
+		} {
+			available.Store(tc.available)
+			original.resets()
+			original.resets()
+			synctest.Wait()
+			if st := h.c.Status(); st.IPv6Available == nil || *st.IPv6Available != tc.available || !st.TUNIPv6 || st.Guarded {
+				t.Fatalf("IPv6 available = %t, status = %+v", tc.available, st)
+			}
+			if h.engineCount() != 1 || original.closed.Load() || strings.Count(h.messages(), tc.message) != 1 {
+				t.Fatalf("got %d engines and logs:\n%s", h.engineCount(), h.messages())
+			}
+		}
+	})
+}
+
+func TestTUNIPv6DebouncesLossAndGain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		var available atomic.Bool
+		available.Store(true)
+		h.c.networkIPv6 = available.Load
+		h.c.ipv6Every = time.Minute
+		h.c.ipv6LossConfirm, h.c.ipv6GainStability = 8*time.Second, 3*time.Second
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		first := h.engine(0)
+
+		available.Store(false)
+		first.resets()
+		synctest.Wait()
+		time.Sleep(4 * time.Second)
+		available.Store(true)
+		first.resets()
+		synctest.Wait()
+		if h.c.ipv6Timer != nil {
+			t.Fatal("route recovery did not cancel the pending loss")
+		}
+		time.Sleep(h.c.ipv6LossConfirm)
+		synctest.Wait()
+		if h.engineCount() != 1 {
+			t.Fatal("transient IPv6 loss rebuilt TUN")
+		}
+
+		available.Store(false)
+		first.resets()
+		synctest.Wait()
+		time.Sleep(4 * time.Second)
+		first.resets() // A repeated notification must keep the original deadline.
+		synctest.Wait()
+		if h.engineCount() != 1 {
+			t.Fatal("rebuilt before confirming IPv6 loss")
+		}
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if h.engineCount() != 2 || engineHasIPv6(h.engine(1)) {
+			t.Fatal("confirmed IPv6 loss did not rebuild TUN once with IPv4")
+		}
+
+		available.Store(true)
+		h.engine(1).resets()
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if h.engineCount() != 2 {
+			t.Fatal("rebuilt before IPv6 gain stabilized")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if h.engineCount() != 3 || !engineHasIPv6(h.engine(2)) {
+			t.Fatal("stable IPv6 gain did not rebuild TUN once with IPv6")
+		}
+	})
+}
+
+func TestProxyIPv6RebuildsImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		var available atomic.Bool
+		available.Store(true)
+		h.c.networkIPv6 = available.Load
+		h.c.ipv6LossConfirm, h.c.ipv6GainStability = time.Minute, time.Minute
+		if err := h.c.Start(opts()); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		available.Store(false)
+		h.engine(0).resets()
+		synctest.Wait()
+		if h.engineCount() != 2 || engineHasIPv6(h.engine(1)) || h.c.Status().Guarded {
+			t.Fatal("proxy session did not rebuild immediately after IPv6 loss")
+		}
+	})
 }
 
 // IPv6 that appears without a network callback is found by the periodic check.

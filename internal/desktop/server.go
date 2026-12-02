@@ -612,6 +612,10 @@ func fieldMatches(typ, field string) bool {
 
 func running(st clientctl.Status) bool { return st.State == "on" || st.State == "connecting" }
 
+func (s *Server) sessionActive(st clientctl.Status) bool {
+	return running(st) || st.Guarded || (s.getVia() == viaTUN && !tunStopped(st))
+}
+
 func (s *Server) connect() (any, error) {
 	defer s.notify()
 	s.mu.Lock()
@@ -851,7 +855,7 @@ func (s *Server) setMode(mode string) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.transact(func(d *appData) { d.Mode = body.Mode }, func() error {
-		if running(s.active().Status()) {
+		if s.sessionActive(s.active().Status()) {
 			return s.active().SetMode(body.Mode)
 		}
 		return nil
@@ -881,7 +885,7 @@ func (s *Server) setTier(tier string) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.transact(func(d *appData) { d.Tier = body.Tier }, func() error {
-		if running(s.active().Status()) {
+		if s.sessionActive(s.active().Status()) {
 			return s.active().SetTier(body.Tier)
 		}
 		return nil
@@ -1100,7 +1104,7 @@ func (s *Server) activateProfile(r *http.Request) (any, error) {
 		return nil, errNoProfile
 	}
 	err = s.transact(func(d *appData) { d.Active = name }, func() error {
-		if !running(s.active().Status()) {
+		if !s.sessionActive(s.active().Status()) {
 			return nil
 		}
 		opts, rev, err := s.options(name)
@@ -1235,10 +1239,10 @@ func (s *Server) putRouting(r *http.Request) (any, error) {
 	return s.routing(), nil
 }
 
-// applyLiveLocked pushes saved settings into a running session. s.mu is held.
+// applyLiveLocked sends saved settings to the session owner. s.mu is held.
 func (s *Server) applyLiveLocked(modeAndTier bool) error {
 	ctl := s.active()
-	if !running(ctl.Status()) {
+	if !s.sessionActive(ctl.Status()) {
 		return nil
 	}
 	data := s.store.Snapshot()
@@ -1317,7 +1321,7 @@ func (s *Server) updateSettings(next Settings) (any, error) {
 		}
 		// Re-checked under the lock: a concurrent disconnect can't be
 		// followed by re-arming the proxy.
-		if !running(s.active().Status()) {
+		if !s.sessionActive(s.active().Status()) {
 			return nil
 		}
 		if err := s.applyLiveLocked(false); err != nil {

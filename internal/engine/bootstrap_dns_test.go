@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mDNS "github.com/miekg/dns"
@@ -240,6 +242,234 @@ func TestBootstrapColdFailureRetriesOnNextQuery(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("cold failure was suppressed instead of retried: %d upstream calls", calls.Load())
 	}
+}
+
+func TestBootstrapResetRejoinsColdWaiters(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		oldErr error
+	}{
+		{name: "stale success"},
+		{name: "stale failure", oldErr: errors.New("old network failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				oldStarted, oldCanceled, oldRelease := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				freshStarted, freshRelease := make(chan struct{}), make(chan struct{})
+				releaseOld := sync.OnceFunc(func() { close(oldRelease) })
+				defer releaseOld()
+				var calls atomic.Int32
+				resolver := testBootstrapDNS(t, &testDoHTransport{tag: "primary", exchange: func(ctx context.Context, q *mDNS.Msg) (*mDNS.Msg, error) {
+					switch calls.Add(1) {
+					case 1:
+						close(oldStarted)
+						<-ctx.Done()
+						if ctx.Err() != context.Canceled {
+							t.Errorf("old lookup ended with %v, want cancellation by reset", ctx.Err())
+						}
+						close(oldCanceled)
+						<-oldRelease
+						if test.oldErr != nil {
+							return nil, test.oldErr
+						}
+						response := bootstrapAddressReply(q, "203.0.113.7")
+						response.Answer[0].Header().Ttl = 3600
+						return response, nil
+					case 2:
+						close(freshStarted)
+						select {
+						case <-freshRelease:
+							return bootstrapAddressReply(q, "203.0.113.8"), nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					default:
+						return nil, errors.New("unexpected bootstrap lookup")
+					}
+				}})
+				query := new(mDNS.Msg).SetQuestion(bootstrapTestHost, mDNS.TypeA)
+				startWaiter := func(id uint16) <-chan bootstrapTestResult {
+					request := query.Copy()
+					request.Id = id
+					return exchangeBootstrapAsync(t.Context(), resolver, request)
+				}
+				before := []<-chan bootstrapTestResult{startWaiter(1), startWaiter(2)}
+				<-oldStarted
+				synctest.Wait()
+
+				resolver.Reset()
+				after := startWaiter(3)
+				<-oldCanceled
+				<-freshStarted
+				close(freshRelease)
+				for index, waiter := range append(before, after) {
+					result := <-waiter
+					checkBootstrapAddress(t, result.response, result.err, "203.0.113.8")
+					if result.response.Id != uint16(index+1) {
+						t.Errorf("waiter %d got query ID %d", index+1, result.response.Id)
+					}
+				}
+				record := resolver.cache[query.Question[0]]
+				freshTTL := record.refresh
+				releaseOld()
+				resolver.lookups.Wait()
+				if record.refresh != freshTTL || record.err != nil || record.pending != nil {
+					t.Fatalf("stale completion changed refresh %v to %v, error %v, pending %v", freshTTL, record.refresh, record.err, record.pending)
+				}
+				response, err := resolver.Exchange(t.Context(), query)
+				checkBootstrapAddress(t, response, err, "203.0.113.8")
+				if calls.Load() != 2 {
+					t.Fatalf("got %d upstream lookups, want 2", calls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestBootstrapResetDiscardsCompletedColdError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		finishOld := make(chan struct{})
+		oldErr := errors.New("old network failed")
+		var calls atomic.Int32
+		resolver := testBootstrapDNS(t, &testDoHTransport{tag: "primary", exchange: func(ctx context.Context, q *mDNS.Msg) (*mDNS.Msg, error) {
+			if calls.Add(1) == 1 {
+				select {
+				case <-finishOld:
+					return nil, oldErr
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return bootstrapAddressReply(q, "203.0.113.8"), nil
+		}})
+		waiterPaused, resumeWaiter := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(resumeWaiter) })
+		defer resume()
+		// Pause the caller after it has captured the old pending lookup.
+		ctx := bootstrapColdWaitContext{Context: t.Context(), beforeWait: sync.OnceFunc(func() {
+			close(waiterPaused)
+			<-resumeWaiter
+		})}
+		query := new(mDNS.Msg).SetQuestion(bootstrapTestHost, mDNS.TypeA)
+		waiter := exchangeBootstrapAsync(ctx, resolver, query)
+		<-waiterPaused
+		resolver.mu.Lock()
+		record := resolver.cache[query.Question[0]]
+		old := record.pending
+		resolver.mu.Unlock()
+		if old == nil {
+			t.Fatal("waiter did not start a cold lookup")
+		}
+
+		close(finishOld)
+		resolver.lookups.Wait()
+		if record.pending != nil || old.completed.IsZero() || !errors.Is(old.err, oldErr) {
+			t.Fatal("old lookup did not detach after completing with an error")
+		}
+		resolver.Reset()
+		response, err := resolver.Exchange(t.Context(), query)
+		checkBootstrapAddress(t, response, err, "203.0.113.8")
+		resume()
+		result := <-waiter
+		checkBootstrapAddress(t, result.response, result.err, "203.0.113.8")
+		if calls.Load() != 2 {
+			t.Fatalf("got %d upstream lookups, want 2", calls.Load())
+		}
+	})
+}
+
+type bootstrapColdWaitContext struct {
+	context.Context
+	beforeWait func()
+}
+
+func (c bootstrapColdWaitContext) Done() <-chan struct{} {
+	c.beforeWait()
+	return c.Context.Done()
+}
+
+func TestBootstrapScopeWaitsForResetGenerations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const generations = 4
+		var release [generations]chan struct{}
+		var finish [generations]func()
+		for index := range release {
+			release[index] = make(chan struct{})
+			finish[index] = sync.OnceFunc(func() { close(release[index]) })
+			defer finish[index]()
+		}
+		started, canceled := make(chan int, generations), make(chan int, generations)
+		var calls atomic.Int32
+		upstream := &testDoHTransport{tag: "primary", exchange: func(ctx context.Context, _ *mDNS.Msg) (*mDNS.Msg, error) {
+			index := int(calls.Add(1)) - 1
+			if index >= generations {
+				return nil, errors.New("unexpected bootstrap lookup")
+			}
+			started <- index
+			<-ctx.Done()
+			canceled <- index
+			<-release[index]
+			return nil, ctx.Err()
+		}}
+		resolver := testBootstrapDNS(t, upstream)
+		resolver.manager = testBootstrapManager{transports: map[string]adapter.DNSTransport{upstream.tag: upstream}}
+		scope := adapter.NewScope(t.Context(), log.NewNOPFactory().NewLogger("bootstrap-test"))
+		t.Cleanup(func() { _ = scope.Close() })
+		if err := resolver.Start(adapter.StartStateStart, scope); err != nil {
+			t.Fatal(err)
+		}
+		query := new(mDNS.Msg).SetQuestion(bootstrapTestHost, mDNS.TypeA)
+		waiter := exchangeBootstrapAsync(t.Context(), resolver, query)
+		for index := range generations {
+			if got := <-started; got != index {
+				t.Fatalf("started lookup %d, want %d", got, index)
+			}
+			if index < generations-1 {
+				resolver.Reset()
+				if got := <-canceled; got != index {
+					t.Fatalf("reset canceled lookup %d, want %d", got, index)
+				}
+			}
+		}
+
+		closed := make(chan error, 1)
+		go func() { closed <- scope.Close() }()
+		if got := <-canceled; got != generations-1 {
+			t.Fatalf("scope canceled lookup %d, want %d", got, generations-1)
+		}
+		for index := 1; index < generations; index++ {
+			finish[index]()
+		}
+		if got := <-waiter; !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("cold waiter returned %v, want scope cancellation", got.err)
+		}
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Fatal("scope closed while the oldest lookup was still running")
+		default:
+		}
+		finish[0]()
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolver.Exchange(t.Context(), query); err == nil || calls.Load() != generations {
+			t.Fatalf("stopped resolver returned %v after %d lookups", err, calls.Load())
+		}
+	})
+}
+
+type bootstrapTestResult struct {
+	response *mDNS.Msg
+	err      error
+}
+
+func exchangeBootstrapAsync(ctx context.Context, resolver *bootstrapDNS, query *mDNS.Msg) <-chan bootstrapTestResult {
+	results := make(chan bootstrapTestResult, 1)
+	resolver.ExchangeAsync(ctx, query, func(response *mDNS.Msg, err error) {
+		results <- bootstrapTestResult{response, err}
+	})
+	return results
 }
 
 func testBootstrapDNS(t *testing.T, upstreams ...adapter.DNSTransport) *bootstrapDNS {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -75,7 +76,11 @@ func (o traceTestOutbound) DialContext(ctx context.Context, network string, addr
 }
 
 func TestExitCountryDialsOnlyTheChosenOutbound(t *testing.T) {
-	ctx := service.ContextWithDefaultRegistry(t.Context())
+	type parentKey struct{}
+	deadline := time.Now().Add(time.Minute)
+	parent, cancel := context.WithDeadline(context.WithValue(t.Context(), parentKey{}, "parent"), deadline)
+	defer cancel()
+	ctx := service.ContextWithDefaultRegistry(parent)
 	calls := 0
 	service.MustRegister[adapter.OutboundManager](ctx, traceTestOutbounds{
 		selectTier: func(tag string) (adapter.Outbound, bool) {
@@ -84,8 +89,17 @@ func TestExitCountryDialsOnlyTheChosenOutbound(t *testing.T) {
 			}
 			return traceTestOutbound{dial: func(gotCtx context.Context, network string, addr M.Socksaddr) (net.Conn, error) {
 				calls++
-				if gotCtx != ctx || network != "tcp" || addr != M.ParseSocksaddrHostPort("www.cloudflare.com", 443) {
-					t.Errorf("lookup dial = %q, %s, context passed = %t", network, addr, gotCtx == ctx)
+				if network != "tcp" || addr.String() != "www.cloudflare.com:443" {
+					t.Errorf("lookup dial = %q, %s", network, addr)
+				}
+				if gotDeadline, ok := gotCtx.Deadline(); !ok || !gotDeadline.Equal(deadline) || gotCtx.Value(parentKey{}) != "parent" {
+					t.Error("lookup dial lost the parent deadline or value")
+				}
+				cancel()
+				select {
+				case <-gotCtx.Done():
+				default:
+					t.Error("lookup dial lost parent cancellation")
 				}
 				return nil, errors.New("test dial failure")
 			}}, true

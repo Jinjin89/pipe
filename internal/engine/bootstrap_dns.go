@@ -40,10 +40,11 @@ type bootstrapDNS struct {
 	upstreams []adapter.DNSTransport
 	ctx       context.Context
 
-	mu      sync.Mutex
-	cache   map[mDNS.Question]*bootstrapRecord
-	changed chan struct{}
-	lookups sync.WaitGroup
+	mu         sync.Mutex
+	cache      map[mDNS.Question]*bootstrapRecord
+	generation uint64
+	changed    chan struct{}
+	lookups    sync.WaitGroup
 }
 
 type bootstrapRecord struct {
@@ -54,10 +55,13 @@ type bootstrapRecord struct {
 }
 
 type bootstrapLookup struct {
-	done      chan struct{}
-	response  *mDNS.Msg
-	err       error
-	completed time.Time
+	done       chan struct{}
+	generation uint64
+	cancel     context.CancelFunc
+	reset      bool
+	response   *mDNS.Msg
+	err        error
+	completed  time.Time
 	// grace is when the cold family stops being waited for, set once for the
 	// whole lookup when the other family has addresses (guarded by mu).
 	grace time.Time
@@ -109,12 +113,28 @@ func (b *bootstrapDNS) Start(stage adapter.StartStage, scope *adapter.Scope) err
 }
 
 func (b *bootstrapDNS) Reset() {
+	var cancels []context.CancelFunc
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.generation++
 	// The engine resets the upstream sockets separately. Refresh the addresses
 	// on the new network without losing the previous successful answers.
 	for _, record := range b.cache {
 		record.refresh = time.Time{}
+		record.err = nil
+		if pending := record.pending; pending != nil {
+			record.pending = nil
+			pending.reset = true
+			close(pending.done)
+			if pending.cancel != nil {
+				cancels = append(cancels, pending.cancel)
+			}
+		}
+	}
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 
@@ -127,85 +147,78 @@ func (b *bootstrapDNS) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 	if !b.hosts[question.Name] || question.Qclass != mDNS.ClassINET || (question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA) {
 		return nil, errors.New("proxy bootstrap only resolves configured endpoint addresses")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	b.mu.Lock()
-	if b.ctx == nil || b.ctx.Err() != nil {
-		b.mu.Unlock()
-		return nil, errors.New("proxy bootstrap resolver is stopped")
-	}
-	record := b.cache[question]
-	if record == nil {
-		record = &bootstrapRecord{}
-		b.cache[question] = record
-	}
-	if record.pending == nil && !time.Now().Before(record.refresh) {
-		pending := &bootstrapLookup{done: make(chan struct{})}
-		record.pending = pending
-		b.lookups.Add(1)
-		go b.refresh(record, pending, message.Copy())
-	}
-	response, err, pending := record.response, record.err, record.pending
 	other := question
 	other.Qtype = mDNS.TypeA
 	if question.Qtype == mDNS.TypeA {
 		other.Qtype = mDNS.TypeAAAA
 	}
-	b.mu.Unlock()
 
-	if response != nil {
-		return bootstrapReply(response, message), nil
-	}
-	if pending == nil {
-		return nil, err
-	}
 	for {
-		select {
-		case <-pending.done:
-			return bootstrapLookupReply(pending, message)
-		default:
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-
 		b.mu.Lock()
-		if peer := b.cache[other]; pending.completed.IsZero() && pending.grace.IsZero() && peer != nil && len(adapter.DNSResponseAddresses(peer.response)) > 0 {
-			pending.grace = time.Now().Add(bootstrapFamilyGrace)
+		if b.ctx == nil || b.ctx.Err() != nil {
+			b.mu.Unlock()
+			return nil, errors.New("proxy bootstrap resolver is stopped")
 		}
-		graceDeadline, changed := pending.grace, b.changed
+		record := b.cache[question]
+		if record == nil {
+			record = &bootstrapRecord{}
+			b.cache[question] = record
+		}
+		if record.pending == nil && !time.Now().Before(record.refresh) {
+			lookupCtx, cancel := context.WithCancel(b.ctx)
+			pending := &bootstrapLookup{done: make(chan struct{}), generation: b.generation, cancel: cancel}
+			record.pending = pending
+			b.lookups.Add(1)
+			go b.refresh(lookupCtx, record, pending, message.Copy())
+		}
+		response, err, pending := record.response, record.err, record.pending
 		b.mu.Unlock()
 
-		var timer *time.Timer
-		var grace <-chan time.Time
-		if !graceDeadline.IsZero() {
-			delay := time.Until(graceDeadline)
-			if delay <= 0 {
-				select {
-				case <-pending.done:
-					return bootstrapLookupReply(pending, message)
-				default:
-					return new(mDNS.Msg).SetReply(message), nil
-				}
-			}
-			timer = time.NewTimer(delay)
-			grace = timer.C
+		if response != nil {
+			return bootstrapReply(response, message), nil
 		}
-		select {
-		case <-ctx.Done():
-			stopBootstrapTimer(timer)
-			return nil, ctx.Err()
-		case <-pending.done:
-			stopBootstrapTimer(timer)
-			return bootstrapLookupReply(pending, message)
-		case <-changed:
-			stopBootstrapTimer(timer)
-		case <-grace:
-			stopBootstrapTimer(timer)
-			select {
-			case <-pending.done:
+		if pending == nil {
+			return nil, err
+		}
+		for {
+			b.mu.Lock()
+			// Recheck ownership before handling either completion or grace expiry.
+			if pending.reset || pending.generation != b.generation {
+				b.mu.Unlock()
+				break
+			}
+			if !pending.completed.IsZero() {
+				b.mu.Unlock()
 				return bootstrapLookupReply(pending, message)
-			default:
+			}
+			if peer := b.cache[other]; pending.grace.IsZero() && peer != nil && len(adapter.DNSResponseAddresses(peer.response)) > 0 {
+				pending.grace = time.Now().Add(bootstrapFamilyGrace)
+			}
+			graceDeadline, changed := pending.grace, b.changed
+			if !graceDeadline.IsZero() && !time.Now().Before(graceDeadline) {
+				b.mu.Unlock()
 				return new(mDNS.Msg).SetReply(message), nil
 			}
+			b.mu.Unlock()
+
+			var timer *time.Timer
+			var grace <-chan time.Time
+			if !graceDeadline.IsZero() {
+				timer = time.NewTimer(time.Until(graceDeadline))
+				grace = timer.C
+			}
+			select {
+			case <-ctx.Done():
+				stopBootstrapTimer(timer)
+				return nil, ctx.Err()
+			case <-pending.done:
+			case <-changed:
+			case <-grace:
+			}
+			stopBootstrapTimer(timer)
 		}
 	}
 }
@@ -236,11 +249,15 @@ func (b *bootstrapDNS) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 	go func() { callback(b.Exchange(ctx, message)) }()
 }
 
-func (b *bootstrapDNS) refresh(record *bootstrapRecord, pending *bootstrapLookup, message *mDNS.Msg) {
+func (b *bootstrapDNS) refresh(ctx context.Context, record *bootstrapRecord, pending *bootstrapLookup, message *mDNS.Msg) {
 	defer b.lookups.Done()
-	response, err := b.exchangeUpstream(message)
+	defer pending.cancel()
+	response, err := b.exchangeUpstream(ctx, message)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if pending.generation != b.generation || record.pending != pending {
+		return
+	}
 	if err == nil {
 		record.response = response
 		record.refresh = time.Now().Add(bootstrapTTL(response))
@@ -257,14 +274,14 @@ func (b *bootstrapDNS) refresh(record *bootstrapRecord, pending *bootstrapLookup
 	b.changed = make(chan struct{})
 }
 
-func (b *bootstrapDNS) exchangeUpstream(message *mDNS.Msg) (*mDNS.Msg, error) {
+func (b *bootstrapDNS) exchangeUpstream(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	var failures []error
 	for _, upstream := range b.upstreams {
-		if err := b.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ctx, cancel := context.WithTimeout(b.ctx, bootstrapUpstreamTimeout)
-		response, err := upstream.Exchange(ctx, message)
+		attemptCtx, cancel := context.WithTimeout(ctx, bootstrapUpstreamTimeout)
+		response, err := upstream.Exchange(attemptCtx, message)
 		cancel()
 		if err == nil && response != nil && !response.Truncated {
 			if response.Rcode == mDNS.RcodeSuccess {

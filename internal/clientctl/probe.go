@@ -117,7 +117,7 @@ func (c *Controller) MeasureProfile(ctx context.Context, options ProbeOptions) (
 		return interruptedProfileTest(), true
 	}
 	if result.Error == "" {
-		result.EffectiveIPv6 = new(s.opts.IPv6 && s.netIPv6)
+		result.EffectiveIPv6 = new(s.opts.IPv6 && s.netIPv6.Load())
 	}
 	return result, true
 }

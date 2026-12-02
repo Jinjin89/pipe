@@ -44,26 +44,26 @@ type Options struct {
 	Tiers          []Tier
 	Manual         Tier
 	Now            func() time.Time
+	TrafficNow     func() time.Time // sleep-inclusive traffic clock, defaults to Now
 	Probe          func(ctx context.Context, tier Tier, burst bool) (stalled bool, err error)
 	Select         func(Tier) error
 	ExtraProbeTime time.Duration // time added to regular and burst probes
 }
 
 type Controller struct {
-	options         Options
-	active          int
-	failedProbes    int
-	tiers           []tierHealth
-	stallProbeAfter time.Time
-	// verified is false until the active tier was checked for this session
-	// or since the last idle network change.
-	verified     bool
-	lastTraffic  atomic.Pointer[time.Time]
-	dialFailures atomic.Int32
-	dialWake     chan struct{}
-	trafficWake  chan struct{}
-	stallWake    chan struct{}
-	resetWake    chan struct{}
+	options             Options
+	active              int
+	failedProbes        int
+	tiers               []tierHealth
+	stallProbeAfter     time.Time
+	verified            bool // The active tier has passed a probe for this session and network.
+	pendingNetworkCheck bool // Run retries the full scan until a tier passes.
+	lastTraffic         atomic.Pointer[time.Time]
+	dialFailures        atomic.Int32
+	dialWake            chan struct{}
+	trafficWake         chan struct{}
+	stallWake           chan struct{}
+	resetWake           chan struct{}
 }
 
 type tierHealth struct {
@@ -90,6 +90,9 @@ func New(options Options) (*Controller, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
+	if options.TrafficNow == nil {
+		options.TrafficNow = options.Now
+	}
 	if options.Probe == nil || options.Select == nil {
 		return nil, fmt.Errorf("failover requires a probe and selector")
 	}
@@ -104,19 +107,30 @@ func New(options Options) (*Controller, error) {
 // ObserveTraffic records proxied application activity. A one-second resolution
 // is sufficient for the idle gate and avoids waking the scheduler for each packet.
 func (c *Controller) ObserveTraffic() {
-	now := c.options.Now()
-	previous := c.lastTraffic.Load()
-	if previous != nil && now.Sub(*previous) < time.Second {
+	now := c.options.TrafficNow()
+	for {
+		previous := c.lastTraffic.Load()
+		// Coalesce nearby observations and keep the newer timestamp if the clock regresses.
+		if previous != nil && now.Sub(*previous) < time.Second {
+			return
+		}
+		if !c.lastTraffic.CompareAndSwap(previous, &now) {
+			continue
+		}
+		if previous == nil || now.Sub(*previous) >= recentTrafficWindow {
+			wake(c.trafficWake)
+		}
 		return
-	}
-	if c.lastTraffic.CompareAndSwap(previous, &now) && (previous == nil || now.Sub(*previous) >= recentTrafficWindow) {
-		wake(c.trafficWake)
 	}
 }
 
-func (c *Controller) recentTraffic(now time.Time) bool {
+func (c *Controller) recentTraffic() bool {
 	last := c.lastTraffic.Load()
-	return last != nil && now.Sub(*last) < recentTrafficWindow
+	if last == nil {
+		return false
+	}
+	age := c.options.TrafficNow().Sub(*last)
+	return age >= 0 && age < recentTrafficWindow
 }
 
 // ObserveFastDial takes results from actual new application connections, not
@@ -135,7 +149,7 @@ func (c *Controller) ObserveFastDial(err error) {
 // The download and its transport are left open while the check runs.
 func (c *Controller) SuspectFastStall() { wake(c.stallWake) }
 
-// Reset requests fresh tier checks after a change of default network.
+// Reset requests fresh tier checks after a network change or system wake.
 func (c *Controller) Reset() { wake(c.resetWake) }
 
 func wake(ch chan<- struct{}) {
@@ -155,8 +169,8 @@ func (c *Controller) Run(ctx context.Context) error {
 	var nextProbe time.Time
 	for {
 		var tick <-chan time.Time
-		now := c.options.Now()
-		if c.recentTraffic(now) {
+		if c.recentTraffic() {
+			now := c.options.Now()
 			if nextProbe.IsZero() {
 				nextProbe = c.schedule(now)
 			}
@@ -170,30 +184,33 @@ func (c *Controller) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-c.trafficWake:
+			if !c.recentTraffic() {
+				continue
+			}
 			c.tiers[c.active].healthySince = time.Time{}
 			if !c.verified {
-				// The first traffic checks the active tier at once instead of
-				// after the idle schedule. Fast hasn't proven itself yet, so
-				// one failure demotes it like a confirmed stall: a network
-				// that blocks UDP costs seconds, not repeated failures. Idle
-				// sessions still send no probes.
-				c.verified = true
+				// First traffic checks immediately and lets unverified Fast
+				// demote after one failed probe.
 				if err := c.check(ctx, true); err != nil {
 					return err
+				}
+				if ctx.Err() == nil && c.failedProbes > 0 {
+					c.pendingNetworkCheck = true
 				}
 				nextProbe = time.Time{}
 			}
 		case <-tick:
 			nextProbe = time.Time{}
-			if c.recentTraffic(c.options.Now()) {
+			if c.recentTraffic() {
 				if err := c.check(ctx, false); err != nil {
 					return err
 				}
 			}
 		case <-c.dialWake:
-			if c.active == 0 && c.recentTraffic(c.options.Now()) {
+			failures := c.dialFailures.Load()
+			if !c.pendingNetworkCheck && c.active == 0 && failures > 0 && c.recentTraffic() {
 				c.tiers[0].healthySince = time.Time{}
-				if c.dialFailures.Load() >= failureLimit {
+				if failures >= failureLimit {
 					if err := c.demote(ctx); err != nil {
 						return err
 					}
@@ -201,7 +218,7 @@ func (c *Controller) Run(ctx context.Context) error {
 					if c.active == 0 {
 						nextProbe = c.options.Now().Add(probePeriod)
 					}
-				} else if c.dialFailures.Load() > 0 {
+				} else {
 					due := c.options.Now().Add(probePeriod)
 					if nextProbe.IsZero() || due.Before(nextProbe) {
 						nextProbe = due
@@ -210,7 +227,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 		case <-c.stallWake:
 			now := c.options.Now()
-			if c.active == 0 && c.recentTraffic(now) && !now.Before(c.stallProbeAfter) {
+			if !c.pendingNetworkCheck && c.active == 0 && c.recentTraffic() && !now.Before(c.stallProbeAfter) {
 				c.stallProbeAfter = now.Add(stallProbeCooldown)
 				if err := c.check(ctx, true); err != nil {
 					return err
@@ -218,13 +235,12 @@ func (c *Controller) Run(ctx context.Context) error {
 				nextProbe = time.Time{}
 			}
 		case <-c.resetWake:
-			if c.recentTraffic(c.options.Now()) {
+			if c.recentTraffic() {
 				if err := c.networkChanged(ctx); err != nil {
 					return err
 				}
 			} else {
 				c.resetHealth()
-				c.verified = false
 			}
 			nextProbe = time.Time{}
 		}
@@ -232,7 +248,7 @@ func (c *Controller) Run(ctx context.Context) error {
 }
 
 func (c *Controller) schedule(now time.Time) time.Time {
-	if c.failedProbes > 0 {
+	if c.pendingNetworkCheck || c.failedProbes > 0 {
 		return now.Add(probePeriod)
 	}
 	due := now.Add(idleInterval - idleJitter + rand.N(2*idleJitter))
@@ -258,6 +274,9 @@ func (c *Controller) probe(ctx context.Context, index int, burst bool) (bool, er
 }
 
 func (c *Controller) check(ctx context.Context, confirmedStall bool) error {
+	if c.pendingNetworkCheck {
+		return c.scanTiers(ctx)
+	}
 	stalled, err := c.probe(ctx, c.active, false)
 	if ctx.Err() != nil {
 		return nil
@@ -268,6 +287,7 @@ func (c *Controller) check(ctx context.Context, confirmedStall bool) error {
 		c.failedProbes++
 		active.healthySince = time.Time{}
 	} else {
+		c.verified = true
 		c.failedProbes = 0
 		now := c.options.Now()
 		if active.healthySince.IsZero() {
@@ -359,12 +379,21 @@ func (c *Controller) switchTo(index int) error {
 func (c *Controller) resetHealth() {
 	clear(c.tiers)
 	c.failedProbes = 0
+	c.verified = false
+	c.pendingNetworkCheck = false
 	c.dialFailures.Store(0)
 }
 
 func (c *Controller) networkChanged(ctx context.Context) error {
 	c.resetHealth()
-	c.verified = true
+	c.pendingNetworkCheck = true
+	return c.scanTiers(ctx)
+}
+
+func (c *Controller) scanTiers(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
 	type result struct {
 		tier    int
 		healthy bool
@@ -377,17 +406,41 @@ func (c *Controller) networkChanged(ctx context.Context) error {
 		}()
 	}
 	best := len(c.tiers)
+	// Drain the probes so Run's caller can close the transport on return.
 	for range c.tiers {
 		checked := <-results
 		if checked.healthy {
 			best = min(best, checked.tier)
 		}
 	}
-	if ctx.Err() == nil && best < len(c.tiers) {
-		for index := range best {
-			c.coolDown(index)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if best == len(c.tiers) {
+		c.verified = false
+		c.failedProbes = 1
+		c.pendingNetworkCheck = true
+		return nil
+	}
+	for index := range best {
+		c.coolDown(index)
+	}
+	sameTier := best == c.active
+	if sameTier {
+		health := &c.tiers[best]
+		health.clean = 0
+		if health.healthySince.IsZero() {
+			health.healthySince = c.options.Now()
 		}
-		return c.switchTo(best)
+	} else if err := c.switchTo(best); err != nil {
+		return err
+	}
+	c.verified = true
+	c.failedProbes = 0
+	c.pendingNetworkCheck = false
+	if sameTier && c.active == 0 && c.dialFailures.Load() > 0 {
+		// Run may have consumed the dial wake while the network check was pending.
+		wake(c.dialWake)
 	}
 	return nil
 }

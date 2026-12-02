@@ -3,17 +3,25 @@
 package sysdns
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 )
 
 // Networksetup controls DNS on macOS network services and reads the active
-// service's DHCP/RA resolver list from scutil.
-type Networksetup struct{ Run Runner }
+// service's DHCP/RA resolver list from scutil. Its runners can be called concurrently.
+type Networksetup struct {
+	Run        Runner
+	RunContext ContextRunner
+	// PrefsSignature optionally identifies the committed network preferences.
+	PrefsSignature func() (string, bool)
+}
 
 type serviceDNS struct {
 	Name      string   `json:"name"`
@@ -27,16 +35,37 @@ type macSnapshot struct {
 	Resolver string       `json:"resolver,omitempty"`
 }
 
-func (n Networksetup) run(name string, args ...string) (string, error) {
-	run := n.Run
-	if run == nil {
-		run = ExecRunner
-	}
-	return run(name, args...)
+type appliedFingerprint struct {
+	location   string
+	currentSet string
+	serviceIDs map[string]string
+	prefsSig   string
 }
 
-func (n Networksetup) services() ([]string, error) {
-	out, err := n.run("/usr/sbin/networksetup", "-listallnetworkservices")
+func (f appliedFingerprint) matches(other appliedFingerprint) bool {
+	return f.location != "" && f.location == other.location &&
+		f.currentSet == other.currentSet && maps.Equal(f.serviceIDs, other.serviceIDs)
+}
+
+func (n Networksetup) run(name string, args ...string) (string, error) {
+	return n.runCtx(context.Background(), name, args...)
+}
+
+func (n Networksetup) runCtx(ctx context.Context, name string, args ...string) (string, error) {
+	if n.RunContext != nil {
+		return n.RunContext(ctx, name, args...)
+	}
+	if n.Run != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return n.Run(name, args...)
+	}
+	return ExecRunnerContext(ctx, name, args...)
+}
+
+func (n Networksetup) services(ctx context.Context) ([]string, error) {
+	out, err := n.runCtx(ctx, "/usr/sbin/networksetup", "-listallnetworkservices")
 	if err != nil {
 		return nil, err
 	}
@@ -106,13 +135,18 @@ func parseAddresses(values []string, primaryInterface ...string) []netip.AddrPor
 }
 
 func (n Networksetup) Capture() (json.RawMessage, error) {
-	names, err := n.services()
+	return n.CaptureContext(context.Background())
+}
+
+// CaptureContext saves the current DNS settings with caller cancellation.
+func (n Networksetup) CaptureContext(ctx context.Context) (json.RawMessage, error) {
+	names, err := n.services(ctx)
 	if err != nil {
 		return nil, err
 	}
 	saved := macSnapshot{Services: make([]serviceDNS, 0, len(names)), Resolver: TUNDNSAddress}
 	for _, name := range names {
-		out, err := n.run("/usr/sbin/networksetup", "-getdnsservers", name)
+		out, err := n.runCtx(ctx, "/usr/sbin/networksetup", "-getdnsservers", name)
 		if err != nil {
 			return nil, err
 		}
@@ -122,7 +156,7 @@ func (n Networksetup) Capture() (json.RawMessage, error) {
 		}
 		saved.Services = append(saved.Services, serviceDNS{Name: name, Automatic: automatic, Servers: servers})
 	}
-	global, err := n.run("/usr/sbin/scutil", "show", "State:/Network/Global/DNS")
+	global, err := n.runCtx(ctx, scutilPath, "show", "State:/Network/Global/DNS")
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +165,11 @@ func (n Networksetup) Capture() (json.RawMessage, error) {
 }
 
 func (n Networksetup) Extend(raw json.RawMessage) (json.RawMessage, error) {
+	return n.ExtendContext(context.Background(), raw)
+}
+
+// ExtendContext captures DNS settings for new services with caller cancellation.
+func (n Networksetup) ExtendContext(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var saved macSnapshot
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return nil, err
@@ -139,7 +178,7 @@ func (n Networksetup) Extend(raw json.RawMessage) (json.RawMessage, error) {
 	for _, service := range saved.Services {
 		known[service.Name] = struct{}{}
 	}
-	names, err := n.services()
+	names, err := n.services(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +186,7 @@ func (n Networksetup) Extend(raw json.RawMessage) (json.RawMessage, error) {
 		if _, ok := known[name]; ok {
 			continue
 		}
-		out, err := n.run("/usr/sbin/networksetup", "-getdnsservers", name)
+		out, err := n.runCtx(ctx, "/usr/sbin/networksetup", "-getdnsservers", name)
 		if err != nil {
 			return nil, err
 		}
@@ -163,11 +202,21 @@ func (n Networksetup) Extend(raw json.RawMessage) (json.RawMessage, error) {
 var errDNSServicesChanged = errors.New("network services changed while applying system DNS")
 
 func (n Networksetup) Apply(raw json.RawMessage) error {
+	return n.ApplyContext(context.Background(), raw, false)
+}
+
+// ApplyContext applies the tunnel resolver with caller cancellation. Skipping
+// writes requires a fingerprint from the Manager's previous successful apply.
+func (n Networksetup) ApplyContext(ctx context.Context, raw json.RawMessage, _ bool) error {
+	return n.applyWithFingerprint(ctx, raw, nil)
+}
+
+func (n Networksetup) applyWithFingerprint(ctx context.Context, raw json.RawMessage, applied *appliedFingerprint) error {
 	var saved macSnapshot
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return err
 	}
-	names, err := n.services()
+	names, err := n.services(ctx)
 	if err != nil {
 		return err
 	}
@@ -180,22 +229,257 @@ func (n Networksetup) Apply(raw json.RawMessage) error {
 			return fmt.Errorf("%w: %q", errDNSServicesChanged, name)
 		}
 	}
+	var location string
+	if applied != nil {
+		location = n.currentLocation(ctx)
+		if applied.location != "" && n.matchesPrefsSignature(applied.prefsSig) &&
+			applied.matches(n.armedFingerprint(ctx, location, names)) {
+			if err := n.checkServices(ctx, names); err != nil {
+				return err
+			}
+			if n.currentLocation(ctx) != location {
+				*applied = appliedFingerprint{}
+				return fmt.Errorf("%w: network location changed during verification", errDNSServicesChanged)
+			}
+			if n.matchesPrefsSignature(applied.prefsSig) {
+				return ctx.Err()
+			}
+		}
+	}
+	wrote := false
+	defer func() {
+		if wrote && ctx.Err() == nil {
+			_ = flushDNS(func(name string, args ...string) (string, error) {
+				return n.runCtx(ctx, name, args...)
+			})
+		}
+	}()
 	for _, name := range names {
-		if _, err := n.run("/usr/sbin/networksetup", "-setdnsservers", name, TUNDNSAddress); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wrote = true
+		if _, err := n.runCtx(ctx, "/usr/sbin/networksetup", "-setdnsservers", name, TUNDNSAddress); err != nil {
 			return err
 		}
 	}
-	after, err := n.services()
+	var prefsSig string
+	var prefsOK bool
+	if applied != nil && wrote {
+		prefsSig, prefsOK = n.preferencesSignature()
+	}
+	if err := n.checkServices(ctx, names); err != nil {
+		return err
+	}
+	if applied != nil {
+		*applied = appliedFingerprint{}
+		if wrote {
+			afterLocation := n.currentLocation(ctx)
+			if location != "" && afterLocation != "" && location != afterLocation {
+				return fmt.Errorf("%w: network location changed from %q to %q", errDNSServicesChanged, location, afterLocation)
+			}
+			if location == afterLocation && prefsOK {
+				fingerprint := n.armedFingerprint(ctx, location, names)
+				if fingerprint.location != "" && n.matchesPrefsSignature(prefsSig) {
+					fingerprint.prefsSig = prefsSig
+					*applied = fingerprint
+				}
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (n Networksetup) preferencesSignature() (string, bool) {
+	if n.PrefsSignature == nil {
+		return "", true
+	}
+	return n.PrefsSignature()
+}
+
+func (n Networksetup) matchesPrefsSignature(expected string) bool {
+	current, ok := n.preferencesSignature()
+	return ok && current == expected
+}
+
+func (n Networksetup) checkServices(ctx context.Context, names []string) error {
+	after, err := n.services(ctx)
 	if err != nil {
 		return err
 	}
-	for _, name := range after {
-		if !slices.Contains(names, name) {
-			return fmt.Errorf("%w: %q", errDNSServicesChanged, name)
+	if !slices.Equal(names, after) {
+		return fmt.Errorf("%w: before %q, after %q", errDNSServicesChanged, names, after)
+	}
+	return nil
+}
+
+const (
+	scutilServicePrefix = "Setup:/Network/Service/"
+	scutilSetupPattern  = "^(Setup:/?|" + scutilServicePrefix + "[^/]+(/DNS)?)$"
+)
+
+var scutilServiceID = regexp.MustCompile(`^[[:alnum:]_-]+$`)
+
+func (n Networksetup) currentLocation(ctx context.Context) string {
+	out, err := n.runCtx(ctx, "/usr/sbin/networksetup", "-getcurrentlocation")
+	name := strings.TrimSpace(out)
+	if err != nil || strings.ContainsAny(name, "\r\n") {
+		return ""
+	}
+	return name
+}
+
+func (n Networksetup) armedFingerprint(ctx context.Context, location string, names []string) appliedFingerprint {
+	if location == "" || len(names) == 0 {
+		return appliedFingerprint{}
+	}
+	out, err := n.runCtx(ctx, scutilPath, "show", scutilSetupPattern, "pattern")
+	if err != nil {
+		return appliedFingerprint{}
+	}
+	snapshot := parseScutilDictionary(out)
+	currentSet := scutilCurrentSet(snapshot, location)
+	if currentSet == "" {
+		return appliedFingerprint{}
+	}
+	delete(snapshot, "Setup:")
+	delete(snapshot, "Setup:/")
+
+	services := make(map[string]map[string]string, len(snapshot))
+	for key, raw := range snapshot {
+		path, ok := strings.CutPrefix(key, scutilServicePrefix)
+		if !ok || !scutilServiceID.MatchString(strings.TrimSuffix(path, "/DNS")) {
+			return appliedFingerprint{}
+		}
+		fields := parseScutilDictionary(raw)
+		if fields == nil {
+			return appliedFingerprint{}
+		}
+		services[key] = fields
+	}
+	applied := make(map[string]struct{}, len(names))
+	serviceIDs := make(map[string]string, len(names))
+	for key, service := range services {
+		if serviceKey, isDNS := strings.CutSuffix(key, "/DNS"); isDNS {
+			if _, exists := services[serviceKey]; !exists {
+				return appliedFingerprint{}
+			}
+			continue
+		}
+		if _, inactive := service["__INACTIVE__"]; inactive {
+			continue
+		}
+		name := service["UserDefinedName"]
+		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\r\n") {
+			return appliedFingerprint{}
+		}
+		if _, duplicate := applied[name]; duplicate || !scutilDNSArmed(services[key+"/DNS"]) {
+			return appliedFingerprint{}
+		}
+		applied[name] = struct{}{}
+		serviceIDs[strings.TrimPrefix(key, scutilServicePrefix)] = name
+	}
+	for _, name := range names {
+		if _, ok := applied[name]; !ok {
+			return appliedFingerprint{}
+		}
+		delete(applied, name) // Each listed name must match a distinct service.
+	}
+	if len(applied) != 0 {
+		return appliedFingerprint{}
+	}
+	return appliedFingerprint{location: location, currentSet: currentSet, serviceIDs: serviceIDs}
+}
+
+func scutilCurrentSet(snapshot map[string]string, location string) string {
+	root := parseScutilDictionary(snapshot["Setup:/"])
+	if _, inactive := root["__INACTIVE__"]; root == nil || inactive {
+		return ""
+	}
+	publishedLocation, named := root["UserDefinedName"]
+	if named && publishedLocation != location {
+		return ""
+	}
+	currentSet := root["CurrentSet"]
+	if raw, exists := snapshot["Setup:"]; exists {
+		// PreferencesMonitor publishes CurrentSet in Setup: and flattens
+		// the set's UserDefinedName into Setup:/ in the same update.
+		metadata := parseScutilDictionary(raw)
+		if _, inactive := metadata["__INACTIVE__"]; inactive || publishedLocation != location {
+			return ""
+		}
+		if currentSet != "" && currentSet != metadata["CurrentSet"] {
+			return ""
+		}
+		currentSet = metadata["CurrentSet"]
+	}
+	id, ok := strings.CutPrefix(currentSet, "/Sets/")
+	if !ok || !scutilServiceID.MatchString(id) {
+		return ""
+	}
+	return currentSet
+}
+
+const (
+	scutilDictionaryStart = "<dictionary> {"
+	scutilArrayStart      = "<array> {"
+)
+
+// parseScutilDictionary reads one complete dictionary, preserving nested
+// values so callers can check the fields at the relevant level.
+func parseScutilDictionary(out string) map[string]string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if lines[0] != scutilDictionaryStart {
+		return nil
+	}
+	fields := make(map[string]string)
+	var container string
+	var containerStart int
+	depth := 1
+	for i := 1; i < len(lines); i++ {
+		line := strings.TrimLeft(lines[i], " \t")
+		if line == "}" {
+			depth--
+			switch depth {
+			case 0:
+				if i != len(lines)-1 {
+					return nil
+				}
+				return fields
+			case 1:
+				fields[container] += "\n" + strings.Join(lines[containerStart+1:i+1], "\n")
+			}
+			continue
+		}
+		key, value, ok := strings.Cut(line, " : ")
+		if !ok || key == "" {
+			return nil
+		}
+		if depth == 1 {
+			if _, duplicate := fields[key]; duplicate {
+				return nil
+			}
+			fields[key] = value
+		}
+		if value == scutilDictionaryStart || value == scutilArrayStart {
+			if depth == 1 {
+				container, containerStart = key, i
+			}
+			depth++
 		}
 	}
-	_ = flushDNS(n.run)
 	return nil
+}
+
+func scutilDNSArmed(dns map[string]string) bool {
+	if _, inactive := dns["__INACTIVE__"]; inactive {
+		return false
+	}
+	lines := strings.Split(dns["ServerAddresses"], "\n")
+	if len(lines) != 3 || lines[0] != scutilArrayStart {
+		return false
+	}
+	return strings.TrimLeft(lines[1], " \t") == "0 : "+TUNDNSAddress
 }
 
 func (n Networksetup) Restore(raw json.RawMessage) (json.RawMessage, error) {
@@ -350,11 +634,11 @@ func parseScutilServers(out string) []string {
 }
 
 func (n Networksetup) CurrentServers() ([]netip.AddrPort, error) {
-	global, ipv4Err := n.run("/usr/sbin/scutil", "show", "State:/Network/Global/IPv4")
+	global, ipv4Err := n.run(scutilPath, "show", "State:/Network/Global/IPv4")
 	service := parseScutilValue(global, "PrimaryService")
 	primaryInterface := parseScutilValue(global, "PrimaryInterface")
 	if service == "" {
-		global6, ipv6Err := n.run("/usr/sbin/scutil", "show", "State:/Network/Global/IPv6")
+		global6, ipv6Err := n.run(scutilPath, "show", "State:/Network/Global/IPv6")
 		if ipv6Err == nil {
 			service = parseScutilValue(global6, "PrimaryService")
 			if primaryInterface == "" {
@@ -367,7 +651,7 @@ func (n Networksetup) CurrentServers() ([]netip.AddrPort, error) {
 	if service == "" || strings.ContainsAny(service, "/\r\n") {
 		return nil, errors.New("active network service is unavailable")
 	}
-	state, err := n.run("/usr/sbin/scutil", "show", "State:/Network/Service/"+service+"/DNS")
+	state, err := n.run(scutilPath, "show", "State:/Network/Service/"+service+"/DNS")
 	if err != nil {
 		return nil, err
 	}

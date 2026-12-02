@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pipe/internal/clientctl"
@@ -52,6 +53,15 @@ type SystemDNS interface {
 	Repair() error
 	Servers() []netip.AddrPort
 }
+
+type contextSystemDNS interface {
+	SetContext(ctx context.Context) error
+}
+
+type dnsError struct{ err error }
+
+func (e *dnsError) Error() string { return e.err.Error() }
+func (e *dnsError) Unwrap() error { return e.err }
 
 // ServeOptions configures Serve.
 type ServeOptions struct {
@@ -95,10 +105,16 @@ type server struct {
 
 	ctl sync.Mutex // serializes start, apply, stop, setMode, setTier
 
+	dnsMu          sync.Mutex // serializes DNS epoch changes and setter admission
+	dnsEpoch       uint64
+	dnsEpochCtx    context.Context
+	dnsEpochCancel context.CancelFunc
+	dnsSets        sync.WaitGroup
+	dnsTUN         atomic.Bool // system DNS is pointed at Pipe while a TUN session runs
+
 	lmu    sync.Mutex // lease state
 	holds  int
 	active bool // a session was started and not stopped
-	dnsTUN bool // system DNS is pointed at Pipe while a TUN session runs
 	gen    uint64
 	timer  *time.Timer
 }
@@ -230,7 +246,7 @@ func (s *server) shutdown() {
 	s.active = false
 	s.lmu.Unlock()
 	s.ctl.Lock()
-	s.opts.Session.Stop()
+	_ = s.stopSession()
 	_ = s.restoreDNS()
 	s.ctl.Unlock()
 	os.Remove(s.opts.Socket)
@@ -356,14 +372,13 @@ func (s *server) dispatch(ctx context.Context, req Request) (any, string) {
 		}
 		s.ctl.Lock()
 		defer s.ctl.Unlock()
-		var dnsErr error
-		ready := func() error {
-			err := s.updateDNS(true)
-			if dnsErr == nil {
-				dnsErr = err
-			}
-			return err
+		var epoch uint64
+		if req.Method == "start" {
+			epoch = s.refreshDNSEpochContext()
+		} else {
+			epoch = s.currentDNSEpoch()
 		}
+		ready := func() error { return s.applyDNSForEpoch(epoch) }
 		if req.Method == "start" {
 			err = ses.StartWithReady(opts, ready)
 		} else if session, ok := ses.(interface {
@@ -373,22 +388,24 @@ func (s *server) dispatch(ctx context.Context, req Request) (any, string) {
 		} else {
 			err = ses.Apply(opts)
 			if err == nil && ses.Status().State == clientctl.StateOn {
-				_ = ready()
+				err = ready()
 			}
 		}
+		var de *dnsError
+		hasDNSErr := errors.As(err, &de)
 		status := ses.Status()
 		// A failed DNS update on an unchanged session still leaves TUN active.
 		if status.Guarded || status.State == clientctl.StateOn || status.State == clientctl.StateConnecting {
 			s.armLease()
 		} else {
 			s.disarmLease()
-			if dnsErr != nil {
-				_ = ses.Stop()
+			if hasDNSErr {
+				_ = s.stopSession()
 			}
 			_ = s.restoreDNS()
 		}
-		if dnsErr != nil {
-			return nil, fmt.Sprintf("Could not set system DNS: %v", dnsErr)
+		if hasDNSErr {
+			return nil, fmt.Sprintf("Could not set system DNS: %v", de.err)
 		}
 		if err != nil {
 			return nil, err.Error()
@@ -401,7 +418,7 @@ func (s *server) dispatch(ctx context.Context, req Request) (any, string) {
 		s.ctl.Lock()
 		defer s.ctl.Unlock()
 		s.disarmLease()
-		stopErr := ses.Stop()
+		stopErr := s.stopSession()
 		dnsErr := s.restoreDNS()
 		if stopErr != nil {
 			return nil, stopErr.Error()
@@ -448,22 +465,87 @@ func (s *server) dispatch(ctx context.Context, req Request) (any, string) {
 	return nil, "Pipe Helper doesn't know that request."
 }
 
-func (s *server) updateDNS(tun bool) error {
-	if !tun {
-		err := s.opts.DNS.Restore()
-		if err == nil {
-			s.dnsTUN = false
-		}
-		return err
+func (s *server) currentDNSEpoch() uint64 {
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	if s.dnsEpochCtx == nil {
+		s.dnsEpochCtx, s.dnsEpochCancel = context.WithCancel(context.Background())
 	}
-	if err := s.opts.DNS.Set(); err != nil {
-		return err
+	return s.dnsEpoch
+}
+
+// refreshDNSEpochContext cancels setters already in flight and keeps retained
+// callbacks usable if the controller needs one for guarded recovery.
+func (s *server) refreshDNSEpochContext() uint64 {
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	if s.dnsEpochCancel != nil {
+		s.dnsEpochCancel()
 	}
-	s.dnsTUN = true
+	s.dnsEpochCtx, s.dnsEpochCancel = context.WithCancel(context.Background())
+	return s.dnsEpoch
+}
+
+func (s *server) advanceDNSEpoch() uint64 {
+	s.dnsMu.Lock()
+	s.dnsEpoch++
+	epoch := s.dnsEpoch
+	cancel := s.dnsEpochCancel
+	s.dnsEpochCtx, s.dnsEpochCancel = context.WithCancel(context.Background())
+	s.dnsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return epoch
+}
+
+func (s *server) applyDNSForEpoch(epoch uint64) error {
+	s.dnsMu.Lock()
+	ctx := s.dnsEpochCtx
+	if epoch != s.dnsEpoch || ctx == nil || ctx.Err() != nil {
+		s.dnsMu.Unlock()
+		return &dnsError{err: context.Canceled}
+	}
+	s.dnsSets.Add(1)
+	s.dnsMu.Unlock()
+	defer s.dnsSets.Done()
+
+	var err error
+	if dns, ok := s.opts.DNS.(contextSystemDNS); ok {
+		err = dns.SetContext(ctx)
+	} else if err = ctx.Err(); err == nil {
+		err = s.opts.DNS.Set()
+	}
+	if err != nil {
+		return &dnsError{err: err}
+	}
+
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	if epoch != s.dnsEpoch || ctx.Err() != nil {
+		return &dnsError{err: context.Canceled}
+	}
+	s.dnsTUN.Store(true)
 	return nil
 }
 
-func (s *server) restoreDNS() error { return s.updateDNS(false) }
+func (s *server) stopSession() error {
+	// The controller can be waiting for a readiness callback.
+	s.advanceDNSEpoch()
+	return s.opts.Session.Stop()
+}
+
+func (s *server) restoreDNS() error {
+	// Lifecycle calls hold ctl, so the new epoch cannot admit a setter
+	// while the canceled setters drain.
+	s.advanceDNSEpoch()
+	s.dnsSets.Wait()
+	if err := s.opts.DNS.Restore(); err != nil {
+		return err
+	}
+	s.dnsTUN.Store(false)
+	return nil
+}
 
 // HoldSession renews the lease for a session observed through Status, including
 // an active session whose Start reply went missing or whose GUI restarted.
@@ -508,8 +590,9 @@ func (s *server) hold(ctx context.Context, conn *net.UnixConn) {
 func (s *server) armLease() {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
+	wasActive := s.active
 	s.active = true
-	if s.holds == 0 {
+	if !wasActive && s.holds == 0 {
 		s.schedule(s.opts.FirstHold)
 	}
 }
@@ -536,6 +619,14 @@ func (s *server) schedule(d time.Duration) {
 }
 
 func (s *server) expire(gen uint64) {
+	s.lmu.Lock()
+	expired := gen == s.gen && s.holds == 0 && s.active
+	s.lmu.Unlock()
+	if !expired {
+		return
+	}
+	// A foreground apply can be holding ctl while it waits for DNS.
+	s.refreshDNSEpochContext()
 	s.ctl.Lock()
 	defer s.ctl.Unlock()
 	s.lmu.Lock()
@@ -545,6 +636,6 @@ func (s *server) expire(gen uint64) {
 	}
 	s.active = false
 	s.lmu.Unlock()
-	s.opts.Session.Stop()
+	_ = s.stopSession()
 	_ = s.restoreDNS()
 }

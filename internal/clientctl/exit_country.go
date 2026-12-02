@@ -11,9 +11,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/sagernet/sing-box/adapter"
-	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/service"
+	"pipe/internal/engine"
 )
 
 const (
@@ -23,15 +21,7 @@ const (
 )
 
 func lookupExitCountry(ctx context.Context, tier string) string {
-	outbounds := service.FromContext[adapter.OutboundManager](ctx)
-	if outbounds == nil {
-		return ""
-	}
-	outbound, ok := outbounds.Outbound(tier)
-	if !ok {
-		return ""
-	}
-	conn, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(exitTraceHost, 443))
+	conn, err := engine.DialProbeOutbound(ctx, tier, exitTraceHost, 443)
 	if err != nil {
 		return ""
 	}

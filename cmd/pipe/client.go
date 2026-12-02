@@ -192,14 +192,26 @@ func runClientSession(ctx context.Context, ctl clientSession, options clientctl.
 		}
 		ctl.SetLANDNSServers(dns.Servers)
 	}
-	// The ready callback and the stop hook run under the controller's lock.
-	// Both shutdown paths restore only after the engine closes.
-	var dnsSetAttempted bool
+	dnsCtx, cancelDNS := context.WithCancel(ctx)
+	var dnsMu sync.Mutex
+	var dnsClosed, dnsSetAttempted bool
+	var dnsSets sync.WaitGroup
+	closeDNS := func() bool {
+		dnsMu.Lock()
+		dnsClosed = true
+		shouldRestore := dns != nil && dnsSetAttempted
+		dnsMu.Unlock()
+		cancelDNS()
+		return shouldRestore
+	}
 	restoreDNS := sync.OnceValue(func() error {
-		if dnsSetAttempted {
-			if err := dns.Restore(); err != nil {
-				return fmt.Errorf("restore system DNS: %w", err)
-			}
+		if !closeDNS() {
+			return nil
+		}
+		// Closing admission under dnsMu lets us wait for every admitted setter.
+		dnsSets.Wait()
+		if err := dns.Restore(); err != nil {
+			return fmt.Errorf("restore system DNS: %w", err)
 		}
 		return nil
 	})
@@ -209,21 +221,45 @@ func runClientSession(ctx context.Context, ctl clientSession, options clientctl.
 		close(stopped)
 	})
 	defer func() {
+		// Stop releases the TUN guard before DNS restoration can run.
+		closeDNS()
 		stopErr := ctl.Stop()
 		runErr = errors.Join(runErr, stopErr, restoreDNS())
 	}()
+	var printStarted sync.Once
 	if err := ctl.StartWithReady(options, func() error {
+		dnsMu.Lock()
+		if dnsClosed || dnsCtx.Err() != nil {
+			dnsMu.Unlock()
+			return context.Canceled
+		}
 		if dns != nil {
 			dnsSetAttempted = true
-			if err := dns.Set(); err != nil {
+			dnsSets.Add(1)
+		}
+		dnsMu.Unlock()
+		if dns != nil {
+			var err error
+			if setter, ok := dns.(interface{ SetContext(context.Context) error }); ok {
+				err = setter.SetContext(dnsCtx)
+			} else if err = dnsCtx.Err(); err == nil {
+				err = dns.Set()
+			}
+			dnsSets.Done()
+			if err != nil {
 				return fmt.Errorf("set system DNS: %w", err)
 			}
 		}
-		if options.TUN {
-			fmt.Fprintln(stderr, "Client started in TUN mode")
-		} else {
-			fmt.Fprintln(stderr, "Client listening on", ctl.Status().Listen)
+		if err := dnsCtx.Err(); err != nil {
+			return err
 		}
+		printStarted.Do(func() {
+			if options.TUN {
+				fmt.Fprintln(stderr, "Client started in TUN mode")
+			} else {
+				fmt.Fprintln(stderr, "Client listening on", ctl.Status().Listen)
+			}
+		})
 		return nil
 	}); err != nil {
 		return err

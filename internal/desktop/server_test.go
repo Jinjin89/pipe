@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1142,6 +1143,187 @@ type leaseTestHelper struct {
 
 func (h *leaseTestHelper) Start(opts clientctl.Options) error { return h.start(opts) }
 func (h *leaseTestHelper) HoldSession()                       { h.holds++ }
+
+type guardedEditHelper struct {
+	*fakeHelper
+	status        *clientctl.Status
+	reject        error
+	modes, tiers  []string
+	applyAttempts []clientctl.Options
+}
+
+func (h *guardedEditHelper) Status() clientctl.Status {
+	if h.status != nil {
+		return *h.status
+	}
+	return h.fakeHelper.Status()
+}
+
+func (h *guardedEditHelper) SetMode(mode string) error {
+	h.modes = append(h.modes, mode)
+	return h.reject
+}
+
+func (h *guardedEditHelper) SetTier(tier string) error {
+	h.tiers = append(h.tiers, tier)
+	return h.reject
+}
+
+func (h *guardedEditHelper) Apply(opts clientctl.Options) error {
+	h.applyAttempts = append(h.applyAttempts, opts)
+	return h.reject
+}
+
+func guardedTUNTestServer(t *testing.T) (*Server, *fakeHelper, func(string, string, string) *httptest.ResponseRecorder) {
+	t.Helper()
+	s, _, h, request := profileRelayTestServer(t)
+	s.cfg.ParseRule = config.ParseRule
+	if err := s.store.Update(func(d *appData) {
+		d.Settings.TUN = true
+		d.Rules = []RuleObject{{Type: "domain", Value: "old.example", Action: "proxy"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	h.state, h.guarded = clientctl.StateError, true
+	return s, h, request
+}
+
+func TestGuardedTUNRejectsAndRollsBackLiveEdits(t *testing.T) {
+	s, h, request := guardedTUNTestServer(t)
+	remote := &guardedEditHelper{fakeHelper: h, reject: errors.New("guarded recovery is in progress")}
+	s.cfg.Helper = remote
+	before := s.store.Snapshot()
+	const relay = "relay.example:8444/444"
+	for _, edit := range []struct {
+		path string
+		body string
+	}{
+		{"/api/mode", `{"mode":"global"}`},
+		{"/api/tier", `{"tier":"stealth"}`},
+		{"/api/routing", `{"mode":"smart","tier":"auto","rules":[{"type":"domain","value":"new.example","action":"direct"}]}`},
+		{"/api/settings", `{"listenPort":8123}`},
+		{"/api/profiles/phone/relay", `{"host":"` + relay + `","on":true}`},
+	} {
+		w := request(http.MethodPut, edit.path, edit.body)
+		var response struct{ Error string }
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusInternalServerError || response.Error != friendly(remote.reject) {
+			t.Fatalf("%s returned %d %s, want the Helper's rejection", edit.path, w.Code, w.Body)
+		}
+		if got := s.store.Snapshot(); !reflect.DeepEqual(got, before) {
+			t.Fatalf("%s changed app data after rejection: %+v", edit.path, got)
+		}
+		persisted := OpenStore(s.store.path)
+		if err := persisted.Err(); err != nil || !reflect.DeepEqual(persisted.Snapshot(), before) {
+			t.Fatalf("%s did not roll back app.json: %v", edit.path, err)
+		}
+	}
+	if len(remote.modes) != 1 || remote.modes[0] != "global" || len(remote.tiers) != 1 || remote.tiers[0] != "stealth" {
+		t.Fatalf("Helper received modes %v and tiers %v", remote.modes, remote.tiers)
+	}
+	if len(remote.applyAttempts) != 3 {
+		t.Fatalf("Helper received %d Apply calls, want one each for rules, settings and relay", len(remote.applyAttempts))
+	}
+	rules := remote.applyAttempts[0].Rules
+	wantRule := config.Rule{Field: "domain", Match: "new.example", Action: "direct"}
+	if len(rules) != 1 || rules[0] != wantRule || remote.applyAttempts[1].Listen != "127.0.0.1:8123" || remote.applyAttempts[2].Relay != relay {
+		t.Fatal("Helper did not receive the requested rules, listen port and relay")
+	}
+	if st := s.Snapshot(); st.Via != viaTUN || !st.Guarded || h.stops != 0 {
+		t.Fatalf("rejected edits lost guarded Helper ownership: %+v", st)
+	}
+}
+
+func TestTUNStatusTimeoutRollsBackLiveEdits(t *testing.T) {
+	s, h, request := guardedTUNTestServer(t)
+	status := clientctl.Status{State: clientctl.StateError, LastError: "helper status timed out"}
+	remote := &guardedEditHelper{fakeHelper: h, status: &status, reject: errors.New("helper edit rejected")}
+	s.cfg.Helper = remote
+	before := s.store.Snapshot()
+	const relay = "relay.example:8444/444"
+	for _, edit := range []struct {
+		path string
+		body string
+	}{
+		{"/api/mode", `{"mode":"global"}`},
+		{"/api/routing", `{"mode":"smart","tier":"auto","rules":[{"type":"domain","value":"new.example","action":"direct"}]}`},
+		{"/api/profiles/phone/relay", `{"host":"` + relay + `","on":true}`},
+	} {
+		w := request(http.MethodPut, edit.path, edit.body)
+		var response struct{ Error string }
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusInternalServerError || response.Error != friendly(remote.reject) {
+			t.Fatalf("%s returned %d %s, want the Helper's rejection", edit.path, w.Code, w.Body)
+		}
+		if got := s.store.Snapshot(); !reflect.DeepEqual(got, before) {
+			t.Fatalf("%s changed app data after rejection: %+v", edit.path, got)
+		}
+		persisted := OpenStore(s.store.path)
+		if err := persisted.Err(); err != nil || !reflect.DeepEqual(persisted.Snapshot(), before) {
+			t.Fatalf("%s did not roll back app.json: %v", edit.path, err)
+		}
+	}
+	if len(remote.modes) != 1 || remote.modes[0] != "global" || len(remote.applyAttempts) != 2 {
+		t.Fatalf("Helper received modes %v and %d Apply calls, want Global and two Apply calls", remote.modes, len(remote.applyAttempts))
+	}
+	wantRule := config.Rule{Field: "domain", Match: "new.example", Action: "direct"}
+	if rules := remote.applyAttempts[0].Rules; len(rules) != 1 || rules[0] != wantRule || remote.applyAttempts[1].Relay != relay {
+		t.Fatal("Helper did not receive the requested rules and relay")
+	}
+	if st := s.Snapshot(); st.Via != viaTUN || st.Guarded || st.LastError != status.LastError {
+		t.Fatalf("rejected edits changed projected Helper status: %+v", st)
+	}
+
+	status = clientctl.Status{State: clientctl.StateOff}
+	if w := request(http.MethodPut, "/api/mode", `{"mode":"global"}`); w.Code != http.StatusOK {
+		t.Fatalf("save-only mode edit returned %d %s", w.Code, w.Body)
+	}
+	if len(remote.modes) != 1 || s.getVia() != "" {
+		t.Fatalf("confirmed stop left ownership %q or sent another mode edit %v", s.getVia(), remote.modes)
+	}
+	before.Mode = "global"
+	persisted := OpenStore(s.store.path)
+	if err := persisted.Err(); err != nil || !reflect.DeepEqual(persisted.Snapshot(), before) || !reflect.DeepEqual(s.store.Snapshot(), before) {
+		t.Fatalf("save-only mode edit did not persist: %v", err)
+	}
+}
+
+func TestGuardedTUNProfileActivationStartsHelper(t *testing.T) {
+	s, h, request := guardedTUNTestServer(t)
+	const host = "other.example"
+	if _, err := s.profiles.Save("other", link.Profile{Host: host, Name: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	var starts []clientctl.Options
+	remote := &leaseTestHelper{fakeHelper: h, start: func(opts clientctl.Options) error {
+		starts = append(starts, opts)
+		if len(starts) == 1 {
+			return errors.New("replacement failed")
+		}
+		h.guarded = false
+		return h.fakeCtl.Start(opts)
+	}}
+	s.cfg.Helper = remote
+	const path = "/api/profiles/other/activate"
+	if w := request(http.MethodPost, path, ""); w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "Replacement failed") {
+		t.Fatalf("failed activation returned %d %s", w.Code, w.Body)
+	}
+	if st := s.Snapshot(); s.store.Snapshot().Active != "phone" || st.Via != viaTUN || !st.Guarded {
+		t.Fatal("failed activation changed the saved profile or lost guarded Helper ownership")
+	}
+	if w := request(http.MethodPost, path, ""); w.Code != http.StatusOK {
+		t.Fatalf("successful activation returned %d %s", w.Code, w.Body)
+	}
+	if len(starts) != 2 || h.stops != 0 || s.store.Snapshot().Active != "other" {
+		t.Fatalf("activation made %d start and %d stop calls or did not save the active profile", len(starts), h.stops)
+	}
+	for _, opts := range starts {
+		if !opts.TUN || opts.Profile.Host != host {
+			t.Fatalf("Helper started TUN=%t for %q, want TUN for %q", opts.TUN, opts.Profile.Host, host)
+		}
+	}
+}
 
 func TestTUNStartTracksOwnershipBeforeRPCAndReconcilesError(t *testing.T) {
 	for _, tc := range []struct {

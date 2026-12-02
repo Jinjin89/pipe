@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ruleAssets "pipe/assets/rules"
@@ -107,6 +109,13 @@ type Instance struct {
 	relay     *relayState
 	closeOnce sync.Once
 	closeErr  error
+	resetMu   sync.Mutex
+	started   bool
+	closed    bool
+
+	continuousNs     func() uint64
+	lastNativeReset  atomic.Uint64
+	nativeResetUnreg func()
 }
 
 func New(ctx context.Context, options Options) (*Instance, error) {
@@ -203,9 +212,26 @@ func New(ctx context.Context, options Options) (*Instance, error) {
 	if err != nil {
 		return nil, err
 	}
+	monitor := instance.box.Network().InterfaceMonitor()
 	if instance.relay != nil && instance.vpn == nil && (instance.relay.fast || instance.relay.stealth) {
 		// Register before any OnNetworkChange subscribers.
-		instance.relay.watchNetwork(instance.box.Network().InterfaceMonitor())
+		instance.relay.watchNetwork(monitor)
+	}
+	if monitor != nil {
+		instance.continuousNs = newContinuousNSClock()
+		callback := monitor.RegisterCallback(func(defaultInterface *control.Interface, _ int) {
+			if defaultInterface == nil {
+				return
+			}
+			instance.resetMu.Lock()
+			defer instance.resetMu.Unlock()
+			if !instance.started || instance.closed || instance.ctx.Err() != nil {
+				return
+			}
+			instance.lastNativeReset.Store(instance.continuousNs())
+			instance.clearDNSCache()
+		})
+		instance.nativeResetUnreg = func() { monitor.UnregisterCallback(callback) }
 	}
 	if options.LogWriter != nil && !options.Server {
 		if factory := service.FromContext[log.Factory](instance.ctx); factory != nil {
@@ -270,11 +296,20 @@ func (i *Instance) Start() error {
 		// Publish the platform default after sing-box's initial network check.
 		i.vpn.applyNetwork(i.ctx, false)
 	}
+	i.resetMu.Lock()
+	i.started = true
+	i.resetMu.Unlock()
 	return nil
 }
 
 func (i *Instance) Close() error {
 	i.closeOnce.Do(func() {
+		i.resetMu.Lock()
+		i.closed = true
+		i.resetMu.Unlock()
+		if i.nativeResetUnreg != nil {
+			i.nativeResetUnreg()
+		}
 		if i.relay != nil && i.relay.stopMonitor != nil {
 			i.relay.stopMonitor()
 		}
@@ -286,6 +321,52 @@ func (i *Instance) Close() error {
 		closeSessions(revoked)
 	})
 	return i.closeErr
+}
+
+// ResetNetwork discards the running engine's connections and relay state after
+// a network change or system sleep. It clears sing-box's DNS cache and reverse
+// mappings while preserving Pipe's shared FakeIP allocator.
+func (i *Instance) ResetNetwork() {
+	i.resetNetwork(0)
+}
+
+// ResetNetworkForSleep resets the running engine after a wake unless a recent
+// native interface update already signaled a reset. It reports whether it reset.
+func (i *Instance) ResetNetworkForSleep(slept time.Duration) bool {
+	return i.resetNetwork(slept)
+}
+
+func (i *Instance) resetNetwork(slept time.Duration) bool {
+	if i == nil || i.box == nil {
+		return false
+	}
+	i.resetMu.Lock()
+	defer i.resetMu.Unlock()
+	if !i.started || i.closed || i.ctx.Err() != nil {
+		return false
+	}
+	if last := i.lastNativeReset.Load(); slept > 0 && last != 0 {
+		now := i.continuousNs()
+		// A pre-sleep notification is at least the reported sleep duration old.
+		if now >= last && now-last < uint64(slept) {
+			return false
+		}
+	}
+	if i.relay != nil {
+		i.relay.reset()
+	}
+	i.box.Network().ResetNetwork(i.ctx)
+	i.clearDNSCache()
+	return true
+}
+
+func (i *Instance) clearDNSCache() {
+	if i == nil || i.ctx == nil {
+		return
+	}
+	if router := service.FromContext[adapter.DNSRouter](i.ctx); router != nil {
+		router.ClearCache()
+	}
 }
 
 func (i *Instance) selector() *group.Selector {
@@ -362,7 +443,21 @@ func (i *Instance) dialProbe(ctx context.Context, tier string) (net.Conn, error)
 	if !found {
 		return nil, fmt.Errorf("tier %q is unavailable", tier)
 	}
-	return dialer.DialContext(context.WithValue(ctx, probeContextKey{}, true), "tcp", M.ParseSocksaddrHostPort(ProbeDomain, 80))
+	return dialer.DialContext(withProbeContext(ctx), "tcp", M.ParseSocksaddrHostPort(ProbeDomain, 80))
+}
+
+// DialProbeOutbound dials a probe destination through the specified outbound
+// without reporting the dial to the failover controller.
+func DialProbeOutbound(ctx context.Context, tier, host string, port uint16) (net.Conn, error) {
+	outbounds := service.FromContext[adapter.OutboundManager](ctx)
+	if outbounds == nil {
+		return nil, errors.New("outbound manager unavailable")
+	}
+	dialer, found := outbounds.Outbound(tier)
+	if !found {
+		return nil, fmt.Errorf("tier %q is unavailable", tier)
+	}
+	return dialer.DialContext(withProbeContext(ctx), "tcp", M.ParseSocksaddrHostPort(host, port))
 }
 
 // MeasureRTT measures the median of three round trips on one authenticated
@@ -437,6 +532,10 @@ func probeViaRelay(conn net.Conn) bool {
 type probeContextKey struct{}
 type fastRelayContextKey struct{}
 type relayedProbeConn struct{ net.Conn }
+
+func withProbeContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeContextKey{}, true)
+}
 
 func probeHTTP(ctx context.Context, conn net.Conn, burst bool) (bool, error) {
 	defer conn.Close()

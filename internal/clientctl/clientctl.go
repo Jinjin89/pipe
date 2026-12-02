@@ -31,9 +31,12 @@ const (
 	StateOn         = "on"
 	StateError      = "error"
 
-	probeTimeout      = 8 * time.Second
-	IPv6WatchInterval = 10 * time.Second
+	probeTimeout       = 8 * time.Second
+	IPv6WatchInterval  = 10 * time.Second
+	wakeSleepThreshold = 5 * time.Second
 )
+
+var errGuardedPaused = errors.New("Network traffic is paused while Pipe restores the TUN connection. Reconnect or disconnect first.")
 
 type Options struct {
 	Profile  link.Profile  // zero for a session without a proxy profile
@@ -114,6 +117,12 @@ type engineAPI interface {
 	RelayState(tag string) string
 	DefaultInterface() string
 	OnNetworkChange(reset func()) func()
+	ResetNetworkForSleep(slept time.Duration) bool
+}
+
+type sleepDetector interface {
+	Supported() bool
+	Check() (slept time.Duration, ok bool)
 }
 
 // Controller owns at most one running session.
@@ -126,14 +135,40 @@ type Controller struct {
 	mu      sync.Mutex // serializes lifecycle operations
 	current *session
 	ready   func() error // readiness callback (e.g. macOS DNS check) retained across rebuilds
+
+	dnsReconcileRetryDelay time.Duration
 	// The guard is held across a TUN rebuild and can outlive both engines.
-	startTUNGuard func() (io.Closer, error)
-	tunGuard      io.Closer
-	releaseDNS    func()
+	startTUNGuard        func() (io.Closer, error)
+	tunGuard             io.Closer
+	releaseDNS           func()
+	guardedRetrySchedule []time.Duration
+	guardedRetryGen      uint64
+	guardedRetryTimer    *time.Timer
+	guardedRecovery      *guardedRecoveryState
+	retrying             *session
+	// Cancellation can run before a lifecycle operation acquires mu.
+	retryMu     sync.Mutex
+	retryCancel context.CancelFunc
 	// networkIPv6 reports whether the network offers IPv6 (engine.NetworkIPv6).
-	networkIPv6 func() bool
-	ipv6Seen    int8          // last networkIPv6 result: 0 unknown, 1 yes, -1 no
-	ipv6Every   time.Duration // how often a session re-checks networkIPv6
+	networkIPv6        func() bool
+	ipv6Seen           int8          // last logged network state: 0 unknown, 1 yes, -1 no
+	ipv6Every          time.Duration // how often a session re-checks networkIPv6
+	ipv6LossConfirm    time.Duration
+	ipv6GainStability  time.Duration
+	ipv6Timer          *time.Timer
+	ipv6PendingSession *session
+	ipv6PendingTarget  bool
+	ipv6Gen            uint64
+
+	trafficNow           func() time.Time
+	newSleepDetector     func() sleepDetector
+	wakeEvery            time.Duration
+	wakeResetDelay       time.Duration
+	hostHasIPv4Default   func() bool
+	strandedDefaultDelay time.Duration
+	strandedRebuildArmed bool // a wake or route observation armed recovery
+	strandedRebuildUsed  bool // the current opportunity was consumed
+
 	// fakeIP lives as long as the controller: apps keep fake IPs after a
 	// rebuild or a stop, so an address must never point at a new name.
 	fakeIP *engine.FakeIP
@@ -141,6 +176,14 @@ type Controller struct {
 	stateMu sync.Mutex
 	owner   *session
 	status  Status
+}
+
+type guardedRecoveryState struct {
+	opts     Options
+	since    *time.Time
+	up, down int64
+	tier     string
+	ready    func() error
 }
 
 func New(logs *logring.Ring) *Controller {
@@ -156,11 +199,21 @@ func NewWithSettings(settings Settings) *Controller {
 		newEngine: func(ctx context.Context, options engine.Options) (engineAPI, error) {
 			return engine.New(ctx, options)
 		},
-		startTUNGuard: startTUNGuard,
-		fakeIP:        &engine.FakeIP{},
-		networkIPv6:   engine.NetworkIPv6,
-		ipv6Every:     IPv6WatchInterval,
-		status:        Status{State: StateOff, Routes: map[string]RouteLatency{}},
+		dnsReconcileRetryDelay: 3 * time.Second,
+		startTUNGuard:          startTUNGuard,
+		guardedRetrySchedule:   []time.Duration{15 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second},
+		networkIPv6:            engine.NetworkIPv6,
+		ipv6Every:              IPv6WatchInterval,
+		ipv6LossConfirm:        8 * time.Second,
+		ipv6GainStability:      3 * time.Second,
+		trafficNow:             engine.NewSleepInclusiveClock(),
+		newSleepDetector:       func() sleepDetector { return engine.NewSleepDetector(wakeSleepThreshold) },
+		wakeEvery:              2 * time.Second,
+		wakeResetDelay:         1200 * time.Millisecond,
+		hostHasIPv4Default:     engine.HostHasIPv4DefaultRoute,
+		strandedDefaultDelay:   3 * time.Second,
+		fakeIP:                 &engine.FakeIP{},
+		status:                 Status{State: StateOff, Routes: map[string]RouteLatency{}},
 	}
 }
 
@@ -186,16 +239,19 @@ func (c *Controller) notifyStopped() {
 }
 
 type session struct {
-	opts      Options // immutable; the live tier is in tier
-	relayHost string
-	netIPv6   bool         // the network had IPv6 when this engine was built
-	tier      atomic.Value // failover.Tier
-	life      sync.Mutex
-	closing   bool
-	work      sync.WaitGroup // connect probe and TestRoutes calls
-	engine    engineAPI
-	ctx       context.Context
-	cancel    context.CancelFunc
+	opts       Options // immutable; the live tier is in tier
+	relayHost  string
+	netIPv6    atomic.Bool  // last network IPv6 state applied to the session
+	tier       atomic.Value // failover.Tier
+	life       sync.Mutex
+	closing    bool
+	work       sync.WaitGroup // in-flight operations that use the engine
+	closeOnce  sync.Once
+	closeErr   error
+	engine     engineAPI
+	ctx        context.Context
+	cancel     context.CancelFunc
+	dnsChanges chan struct{}
 
 	up, down           atomic.Int64
 	proxyUp, proxyDown atomic.Int64
@@ -333,53 +389,60 @@ func (c *Controller) Start(opts Options) error {
 }
 
 // StartWithReady calls ready after the engine is up, before probes or rebuilds
-// can start. If ready returns an error, the engine is closed. The callback
-// must not call lifecycle methods.
+// can start. If ready returns an error, the engine is closed. During background
+// recovery and network changes the retained callback can overlap lifecycle work.
+// It must not call lifecycle methods.
 func (c *Controller) StartWithReady(opts Options, ready func() error) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	opts, err := c.normalize(opts)
 	if err != nil {
 		return err
 	}
+	c.cancelActiveRetry()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err := c.protectReplacement(); err != nil {
 		return err
 	}
+	c.cancelGuardedRetry()
+	_ = c.closeRetrying()
+	c.strandedRebuildArmed, c.strandedRebuildUsed = false, false
+	recovery := c.guardedRecovery
+	if s := c.current; s != nil && c.tunGuard != nil {
+		rollbackReady := c.ready
+		if rollbackReady == nil {
+			rollbackReady = ready
+		}
+		recovery = c.recoverySnapshot(s, rollbackReady)
+	}
 	hadSession := c.current != nil
-	c.ready = ready
 	c.closeCurrent()
 	c.stateMu.Lock()
 	c.status = Status{State: StateOff, Guarded: c.tunGuard != nil, Routes: map[string]RouteLatency{}}
 	c.stateMu.Unlock()
 	now := time.Now()
-	err = c.launch(opts, &now, 0, 0, "", ready)
+	err = c.launch(opts, &now, 0, 0, "", ready, true)
 	if err != nil && (hadSession || c.tunGuard != nil) {
-		return c.failedRebuild(err, nil)
+		if recovery == nil {
+			recovery = &guardedRecoveryState{opts: opts, since: &now, ready: ready}
+		}
+		return c.failedRebuild(err, nil, recovery)
+	}
+	if err == nil {
+		c.ready = ready
 	}
 	return err
 }
 
 // launch builds and starts a session. Callers hold c.mu and have closed any
 // previous session.
-func (c *Controller) launch(opts Options, since *time.Time, up, down int64, previousTier string, ready func() error) error {
-	c.stateMu.Lock()
-	c.owner = nil
-	c.status.State = StateConnecting
-	c.status.Profile, c.status.Server = opts.Profile.Name, opts.Profile.Host
-	c.status.Relay = ""
-	c.status.Mode, c.status.TierPreference = opts.Mode, string(opts.Tier)
-	c.status.Tier, c.status.RescueAvailable = "", opts.Profile.CDN != ""
-	c.status.IPv6Available = nil
-	c.status.TUNIPv6 = false
-	c.status.Listen = opts.Listen
-	if opts.TUN && opts.TUNOnly {
-		c.status.Listen = ""
-	}
-	c.status.LatencyMs, c.status.LastError = nil, ""
-	c.status.Routes = map[string]RouteLatency{}
-	c.stateMu.Unlock()
-	s, err := c.build(opts)
+func (c *Controller) launch(opts Options, since *time.Time, up, down int64, previousTier string, ready func() error, probe bool) error {
+	detector := c.prepareSession(opts)
+	s, _, err := c.buildForContext(context.Background(), opts, c.checkIPv6(), c.landDNSServers)
 	if err != nil {
+		return c.fail(opts, err)
+	}
+	if err := c.startSession(s); err != nil {
+		_ = s.close()
 		return c.fail(opts, err)
 	}
 	if ready != nil {
@@ -389,9 +452,45 @@ func (c *Controller) launch(opts Options, since *time.Time, up, down int64, prev
 			return err
 		}
 	}
+	c.commitSession(s, detector, since, up, down, previousTier, probe)
+	return nil
+}
+
+// prepareSession sets connecting status and samples the clock before startup.
+// Callers hold c.mu.
+func (c *Controller) prepareSession(opts Options) sleepDetector {
+	c.stateMu.Lock()
+	c.owner = nil
+	c.status.State = StateConnecting
+	c.status.Profile, c.status.Server = opts.Profile.Name, opts.Profile.Host
+	c.status.Relay = ""
+	c.status.Mode, c.status.TierPreference = opts.Mode, string(opts.Tier)
+	c.status.Tier, c.status.RescueAvailable = "", opts.Profile.CDN != ""
+	c.status.IPv6Available = nil
+	c.status.TUNIPv6 = c.status.Guarded
+	c.status.Listen = opts.Listen
+	if opts.TUN && opts.TUNOnly {
+		c.status.Listen = ""
+	}
+	c.status.LatencyMs, c.status.LastError = nil, ""
+	c.status.Routes = map[string]RouteLatency{}
+	c.stateMu.Unlock()
+	if c.newSleepDetector != nil {
+		if d := c.newSleepDetector(); d != nil && d.Supported() {
+			d.Check() // Capture a baseline before the engine can start.
+			return d
+		}
+	}
+	return nil
+}
+
+// commitSession publishes a ready session while the caller holds c.mu.
+func (c *Controller) commitSession(s *session, detector sleepDetector, since *time.Time, up, down int64, previousTier string, probe bool) {
 	if err := c.releaseTUNGuard(); err != nil {
 		c.event(logring.Warn, "Could not clean up TUN protection: %s", err)
 	}
+	c.cancelGuardedRetry()
+	c.guardedRecovery = nil
 	s.up.Store(up)
 	s.down.Store(down)
 	c.current = s
@@ -399,35 +498,36 @@ func (c *Controller) launch(opts Options, since *time.Time, up, down int64, prev
 	c.owner = s
 	c.status.State = StateOn
 	c.status.Relay = s.relayHost
-	tier := displayedTier(opts)
+	tier := displayedTier(s.opts)
 	c.status.Tier = tier
 	c.status.ConnectedSince = since
-	netIPv6 := s.netIPv6
+	netIPv6 := s.netIPv6.Load()
 	c.status.IPv6Available = &netIPv6
-	c.status.TUNIPv6 = opts.TUN
+	c.status.TUNIPv6 = s.opts.TUN
 	c.stateMu.Unlock()
 	c.reportTier(previousTier, tier)
 	c.resumeAuto(s)
 	s.reportDone = make(chan struct{})
 	go c.report(s, up, down)
 	go c.watchIPv6(s)
-	if !c.settings.SkipConnectProbe && s.begin() {
+	if detector != nil {
+		go c.watchWake(s, detector)
+	}
+	if s.dnsChanges != nil {
+		go c.watchDNSChanges(s)
+	}
+	if probe && !c.settings.SkipConnectProbe && s.begin() {
 		go func() {
 			defer s.work.Done()
 			c.connectProbe(s)
 		}()
 	}
-	return nil
 }
 
-// build configures both TUN address families so newly acquired IPv6 cannot
-// bypass an active IPv4 session while the interface monitor catches up.
-func (c *Controller) build(opts Options) (*session, error) {
-	netIPv6 := c.checkIPv6()
-	return c.buildFor(opts, netIPv6)
-}
-
-func (c *Controller) buildFor(opts Options, netIPv6 bool) (*session, error) {
+// buildForContext constructs an engine without starting it. Both TUN address
+// families are configured so newly acquired IPv6 stays captured.
+// The returned stop function detaches the session from the startup attempt.
+func (c *Controller) buildForContext(attemptCtx context.Context, opts Options, netIPv6 bool, lanDNS func() []netip.AddrPort) (*session, func() bool, error) {
 	useIPv6 := opts.IPv6 && netIPv6
 	client := config.ClientOptions{
 		Preferences: config.Preferences{Mode: opts.Mode, IPv6: useIPv6, Rules: opts.Rules, TUN: opts.TUN},
@@ -440,17 +540,25 @@ func (c *Controller) buildFor(opts Options, netIPv6 bool) (*session, error) {
 		client.Profile = &opts.Profile
 	}
 	if opts.TUN && runtime.GOOS == "darwin" {
-		client.LANDNSServers = c.landDNSServers
+		client.LANDNSServers = lanDNS
 	}
 	if opts.Mode == config.Direct && !opts.RulesInDirect {
 		client.Rules = nil
 	}
 	compiled, err := config.BuildClient(client)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if err := attemptCtx.Err(); err != nil {
+		return nil, nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{opts: opts, relayHost: compiled.Relay.Host, netIPv6: netIPv6, ctx: ctx, cancel: cancel}
+	stopCancel := context.AfterFunc(attemptCtx, cancel)
+	s := &session{opts: opts, relayHost: compiled.Relay.Host, ctx: ctx, cancel: cancel}
+	if opts.TUN {
+		s.dnsChanges = make(chan struct{}, 1)
+	}
+	s.netIPv6.Store(netIPv6)
 	s.tier.Store(opts.Tier)
 	compiled.FakeIP = c.fakeIP
 	compiled.LogWriter = c.settings.Logs.Writer()
@@ -482,33 +590,47 @@ func (c *Controller) buildFor(opts Options, netIPv6 bool) (*session, error) {
 	}
 	instance, err := c.newEngine(ctx, compiled)
 	if err != nil {
+		stopCancel()
 		cancel()
-		return nil, fmt.Errorf("configure client engine: %w", err)
+		return nil, nil, fmt.Errorf("configure client engine: %w", err)
 	}
 	s.engine = instance
 	if err := c.enableAuto(s); err != nil {
+		stopCancel()
 		_ = s.close()
-		return nil, err
+		return nil, nil, err
 	}
-	if err := instance.Start(); err != nil {
-		_ = s.close()
-		return nil, fmt.Errorf("start client engine: %w", err)
+	return s, stopCancel, nil
+}
+
+// startSession installs routes under c.mu so they cannot appear after Stop.
+func (c *Controller) startSession(s *session) error {
+	if err := s.engine.Start(); err != nil {
+		return fmt.Errorf("start client engine: %w", err)
 	}
-	s.unregister = instance.OnNetworkChange(func() {
+	s.unregister = s.engine.OnNetworkChange(func() {
 		if ctl := s.controller.Load(); ctl != nil {
 			ctl.Reset()
 		}
-		if c.networkIPv6() != s.netIPv6 {
-			go c.followIPv6(s)
-		}
+		// A return to the session's IPv6 state can cancel a pending rebuild.
+		go func() {
+			c.followIPv6(s)
+			s.requestDNSReconcile()
+		}()
 	})
-	return s, nil
+	return nil
 }
 
 // checkIPv6 reports whether the network has IPv6 and logs when that changes.
 // Callers hold c.mu.
 func (c *Controller) checkIPv6() bool {
 	has := c.networkIPv6()
+	c.recordIPv6Seen(has)
+	return has
+}
+
+// recordIPv6Seen logs network IPv6 transitions. Callers hold c.mu.
+func (c *Controller) recordIPv6Seen(has bool) {
 	seen := int8(-1)
 	if has {
 		seen = 1
@@ -521,75 +643,322 @@ func (c *Controller) checkIPv6() bool {
 		}
 		c.ipv6Seen = seen
 	}
-	return has
 }
 
 // watchIPv6 re-checks the network every ipv6Every until s closes. Network
 // callbacks follow the default interface only, so IPv6 can appear unnoticed
 // on another one; the check reads local state and sends nothing.
 func (c *Controller) watchIPv6(s *session) {
-	watchIPv6(s.ctx, c.ipv6Every, s.netIPv6, c.networkIPv6, func(bool) { c.followIPv6(s) })
-}
-
-func watchIPv6(ctx context.Context, every time.Duration, initial bool, networkIPv6 func() bool, changed func(bool)) {
+	every := c.ipv6Every
 	if every <= 0 {
 		every = IPv6WatchInterval
 	}
-	if networkIPv6 == nil || changed == nil {
-		return
-	}
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
-	previous := initial
 	for {
 		select {
-		case <-ctx.Done():
+		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
-			current := networkIPv6()
-			if current != previous {
-				previous = current
-				if ctx.Err() == nil {
-					changed(current)
-				}
-			}
+			c.followIPv6(s)
 		}
 	}
 }
 
-// followIPv6 rebuilds s when the network gained or lost IPv6 since s was built.
+// followIPv6 reconciles a network change with the live session. A return to
+// the session's current network state cancels any pending rebuild.
 func (c *Controller) followIPv6(s *session) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.current == s && c.networkIPv6() != s.netIPv6 {
-		next := s.current()
-		var ready func() error
-		if next.TUN {
-			ready = c.ready
+	if c.current != s {
+		return
+	}
+	now := c.networkIPv6()
+	if now == s.netIPv6.Load() {
+		c.cancelPendingIPv6()
+		return
+	}
+	if !s.opts.IPv6 {
+		c.recordIPv6Seen(now)
+		s.netIPv6.Store(now)
+		c.update(s, func(st *Status) { st.IPv6Available = new(now) })
+		c.cancelPendingIPv6()
+		return
+	}
+	if s.opts.TUN {
+		delay := c.ipv6LossConfirm
+		if now {
+			delay = c.ipv6GainStability
 		}
-		_ = c.replace(next, ready)
+		if delay > 0 {
+			c.scheduleIPv6(s, now, delay)
+			return
+		}
+	}
+	c.rebuildForNetworkChange(s)
+}
+
+func (c *Controller) scheduleIPv6(s *session, target bool, delay time.Duration) {
+	if c.ipv6PendingSession == s && c.ipv6PendingTarget == target {
+		return
+	}
+	c.cancelPendingIPv6()
+	c.ipv6Gen++
+	gen := c.ipv6Gen
+	c.ipv6PendingSession, c.ipv6PendingTarget = s, target
+	c.ipv6Timer = time.AfterFunc(delay, func() { c.applyPendingIPv6(s, target, gen) })
+}
+
+func (c *Controller) cancelPendingIPv6() {
+	if c.ipv6Timer != nil {
+		c.ipv6Timer.Stop()
+		c.ipv6Timer, c.ipv6PendingSession = nil, nil
+		c.ipv6Gen++
 	}
 }
 
+func (c *Controller) applyPendingIPv6(s *session, target bool, gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen != c.ipv6Gen || c.current != s {
+		return
+	}
+	c.cancelPendingIPv6()
+	if c.networkIPv6() == target && target != s.netIPv6.Load() {
+		c.rebuildForNetworkChange(s)
+	}
+}
+
+// rebuildForNetworkChange runs with c.mu held and s still current.
+func (c *Controller) rebuildForNetworkChange(s *session) {
+	var ready func() error
+	if s.opts.TUN {
+		ready = c.ready
+	}
+	_ = c.replace(s.current(), ready, ready, false)
+}
+
+func (s *session) requestDNSReconcile() {
+	select {
+	case s.dnsChanges <- struct{}{}:
+	default:
+	}
+}
+
+// watchDNSChanges runs one reconciliation at a time and retains one pending
+// notification so a route change during a DNS update is checked again.
+func (c *Controller) watchDNSChanges(s *session) {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.dnsChanges:
+			c.reconcileDNS(s)
+		}
+	}
+}
+
+func (c *Controller) reconcileDNS(s *session) {
+	c.mu.Lock()
+	if c.current != s || !s.opts.TUN || c.ready == nil {
+		c.mu.Unlock()
+		return
+	}
+	ready := c.ready
+	c.mu.Unlock()
+	err := c.tryReconcileDNS(s, ready)
+	if err == nil {
+		return
+	}
+
+	// The session work slot has been released, so closeCurrent can wait for work.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current != s || !s.opts.TUN || s.ctx.Err() != nil {
+		return
+	}
+	if guardErr := c.protectReplacement(); guardErr != nil {
+		c.event(logring.Warn, "%s", guardErr)
+		return
+	}
+	recovery := c.recoverySnapshot(s, c.ready)
+	c.closeCurrent()
+	_ = c.failedRebuild(err, nil, recovery)
+}
+
+func (c *Controller) tryReconcileDNS(s *session, ready func() error) error {
+	if !s.begin() {
+		return nil
+	}
+	defer s.work.Done()
+	var err error
+	for attempt := range 3 {
+		if attempt > 0 {
+			timer := time.NewTimer(c.dnsReconcileRetryDelay)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+		}
+		if s.ctx.Err() != nil {
+			return nil
+		}
+		err = ready()
+		if err == nil || s.ctx.Err() != nil {
+			return nil
+		}
+		c.event(logring.Warn, "Could not update system DNS after network change: %s", err)
+	}
+	return err
+}
+
+func (c *Controller) watchWake(s *session, detector sleepDetector) {
+	c.mu.Lock()
+	if c.current != s {
+		c.mu.Unlock()
+		return
+	}
+	eligible := c.strandedRebuildArmed && !c.strandedRebuildUsed
+	c.mu.Unlock()
+	every := c.wakeEvery
+	if c.hostHasIPv4Default != nil && c.strandedDefaultDelay > 0 {
+		every = min(every, c.strandedDefaultDelay)
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	var hostRouteSeenAt time.Time
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		slept, woke := detector.Check()
+		if s.ctx.Err() != nil {
+			return
+		}
+		if woke {
+			hostRouteSeenAt = time.Time{}
+			eligible = true
+			c.handleWake(s, slept)
+		}
+		if c.hostHasIPv4Default == nil {
+			continue
+		}
+		if !s.hasNoDefaultInterface() || !c.hostHasIPv4Default() {
+			if !eligible || !hostRouteSeenAt.IsZero() {
+				c.armStrandedRebuild(s)
+			}
+			eligible = true
+			hostRouteSeenAt = time.Time{}
+			continue
+		}
+		if !eligible {
+			continue
+		}
+		now := time.Now()
+		if hostRouteSeenAt.IsZero() {
+			hostRouteSeenAt = now
+		}
+		if now.Sub(hostRouteSeenAt) >= c.strandedDefaultDelay {
+			eligible = !c.rebuildIfStranded(s)
+			hostRouteSeenAt = time.Time{}
+		}
+	}
+}
+
+func (c *Controller) handleWake(s *session, slept time.Duration) {
+	c.armStrandedRebuild(s)
+	c.event(logring.Info, "System woke after %s; refreshing network connections", slept.Round(time.Second))
+	if delay := c.wakeResetDelay; delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		slept += delay
+	}
+	s.resetAfterSleep(slept)
+	c.followIPv6(s)
+	s.requestDNSReconcile()
+}
+
+func (s *session) resetAfterSleep(slept time.Duration) {
+	if !s.begin() {
+		return
+	}
+	// Stop and replace hold c.mu while waiting for s.work to finish. Keep
+	// network resets scoped to this work item before following up under c.mu.
+	defer s.work.Done()
+	if s.engine.ResetNetworkForSleep(slept) {
+		if ctl := s.controller.Load(); ctl != nil {
+			ctl.Reset()
+		}
+	}
+}
+
+func (s *session) hasNoDefaultInterface() bool {
+	if !s.begin() {
+		return false
+	}
+	defer s.work.Done()
+	return s.engine.DefaultInterface() == ""
+}
+
+func (c *Controller) armStrandedRebuild(s *session) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current == s {
+		c.strandedRebuildArmed, c.strandedRebuildUsed = true, false
+	}
+}
+
+// rebuildIfStranded reports whether the current recovery opportunity was used.
+func (c *Controller) rebuildIfStranded(s *session) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current != s || !c.strandedRebuildArmed || c.strandedRebuildUsed {
+		return true
+	}
+	if c.hostHasIPv4Default == nil || s.engine.DefaultInterface() != "" {
+		return false
+	}
+	// The native monitor can recover while the host route check is running.
+	if !c.hostHasIPv4Default() || s.engine.DefaultInterface() != "" {
+		return false
+	}
+	c.strandedRebuildUsed = true
+	c.rebuildForNetworkChange(s)
+	return true
+}
+
 func (s *session) close() error {
-	s.life.Lock()
-	s.closing = true
-	s.life.Unlock()
-	s.cancel()
-	s.work.Wait()
-	s.pauseAuto()
-	s.controller.Store(nil)
-	if s.unregister != nil {
-		s.unregister()
-	}
-	if s.reportDone != nil {
-		<-s.reportDone
-	}
-	return s.engine.Close()
+	s.closeOnce.Do(func() {
+		s.life.Lock()
+		s.closing = true
+		s.life.Unlock()
+		s.cancel()
+		s.work.Wait()
+		s.pauseAuto()
+		s.controller.Store(nil)
+		if s.unregister != nil {
+			s.unregister()
+		}
+		if s.reportDone != nil {
+			<-s.reportDone
+		}
+		s.closeErr = s.engine.Close()
+	})
+	return s.closeErr
 }
 
 // closeCurrent stops the running session without touching the status.
 func (c *Controller) closeCurrent() {
+	c.cancelPendingIPv6()
 	if s := c.current; s != nil {
 		c.current = nil
 		c.stateMu.Lock()
@@ -643,18 +1012,22 @@ func portOf(listen string) string {
 
 // Stop disconnects. It is safe to call when already off.
 func (c *Controller) Stop() error {
+	c.cancelActiveRetry()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cancelPendingIPv6()
+	c.cancelGuardedRetry()
+	c.strandedRebuildArmed, c.strandedRebuildUsed = false, false
 	c.ready = nil
+	retryErr := c.closeRetrying()
 	if c.current == nil {
 		c.stateMu.Lock()
-		if c.status.State == StateError {
-			c.status.State, c.status.LastError = StateOff, ""
-			c.status.Relay = ""
-			c.status.TUNIPv6 = false
-		}
+		c.status.State, c.status.LastError = StateOff, ""
+		c.status.Relay = ""
+		c.status.TUNIPv6 = false
 		c.stateMu.Unlock()
-		err := c.releaseTUNGuard()
+		err := errors.Join(retryErr, c.releaseTUNGuard())
+		c.guardedRecovery = nil
 		if err != nil && !c.settings.RawErrors {
 			return errors.New("Pipe stopped, but TUN protection reported a cleanup error.")
 		}
@@ -675,6 +1048,7 @@ func (c *Controller) Stop() error {
 	c.status.Routes = map[string]RouteLatency{}
 	c.stateMu.Unlock()
 	err := errors.Join(s.close(), c.releaseTUNGuard())
+	c.guardedRecovery = nil
 	c.event(logring.Info, "Disconnected")
 	if err != nil && !c.settings.RawErrors {
 		return errors.New("Pipe stopped, but shutdown reported an error.")
@@ -685,11 +1059,14 @@ func (c *Controller) Stop() error {
 // SetMode switches routing mode live by rebuilding the engine. When off it
 // only validates; the caller passes the mode to the next Start.
 func (c *Controller) SetMode(mode string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current == nil && c.tunGuard != nil {
+		return errGuardedPaused
+	}
 	if !config.ValidMode(mode) {
 		return errors.New("Routing mode must be Smart, Global or Direct.")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.current == nil || c.current.opts.Mode == mode {
 		return nil
 	}
@@ -699,7 +1076,7 @@ func (c *Controller) SetMode(mode string) error {
 	if next.TUN {
 		ready = c.ready
 	}
-	return c.replace(next, ready)
+	return c.replace(next, ready, ready, true)
 }
 
 // SetTier switches the route preference. The engine is not rebuilt. When off
@@ -710,6 +1087,9 @@ func (c *Controller) SetTier(tier string) error {
 	t := failover.Tier(tier)
 	s := c.current
 	if s == nil {
+		if c.tunGuard != nil {
+			return errGuardedPaused
+		}
 		return nil
 	}
 	if !validTier(t, s.opts.Profile.CDN != "") || tier == "" {
@@ -772,18 +1152,24 @@ func (c *Controller) Apply(opts Options) error {
 }
 
 // ApplyWithReady checks readiness before releasing protection on a rebuild or
-// rollback. The callback must not call lifecycle methods.
+// rollback. After a successful apply, the callback is retained as described in
+// StartWithReady.
 func (c *Controller) ApplyWithReady(opts Options, ready func() error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.current
 	if s == nil {
+		if c.tunGuard != nil {
+			return errGuardedPaused
+		}
 		return nil
 	}
 	if ready == nil && opts.TUN {
 		ready = c.ready
-	} else if ready != nil {
-		c.ready = ready
+	}
+	rollbackReady := c.ready
+	if rollbackReady == nil {
+		rollbackReady = ready
 	}
 	opts, err := c.normalize(opts)
 	if err != nil {
@@ -796,41 +1182,50 @@ func (c *Controller) ApplyWithReady(opts Options, ready func() error) error {
 		opts.TUN != old.TUN || opts.TUNOnly != old.TUNOnly || opts.SystemProxy != old.SystemProxy ||
 		opts.RulesInDirect != old.RulesInDirect || opts.TestCAFile != old.TestCAFile ||
 		opts.TestAddress != old.TestAddress || !maps.Equal(opts.TestHosts, old.TestHosts) {
-		return c.replace(opts, ready)
+		err = c.replace(opts, ready, rollbackReady, true)
+	} else {
+		err = c.setTier(s, opts.Tier)
+		if err == nil && ready != nil {
+			err = ready()
+		}
 	}
-	if err := c.setTier(s, opts.Tier); err != nil {
-		return err
+	if err == nil && ready != nil {
+		c.ready = ready
 	}
-	if ready != nil {
-		return ready()
-	}
-	return nil
+	return err
 }
 
 // replace rebuilds the session, keeping the byte totals and connect time. If
 // the new session fails it tries to bring the previous one back.
-func (c *Controller) replace(next Options, ready func() error) error {
-	previous := c.current
-	prevOpts := previous.current()
+func (c *Controller) replace(next Options, ready, rollbackReady func() error, probe bool) error {
 	if err := c.protectReplacement(); err != nil {
 		return err
 	}
-	c.stateMu.Lock()
-	since := c.status.ConnectedSince
-	c.stateMu.Unlock()
-	up, down := previous.up.Load(), previous.down.Load()
+	recovery := c.recoverySnapshot(c.current, rollbackReady)
 	c.closeCurrent()
-	tier := c.activeTier()
-	err := c.launch(next, since, up, down, tier, ready)
+	recovery.tier = c.activeTier()
+	err := c.launch(next, recovery.since, recovery.up, recovery.down, recovery.tier, ready, probe)
 	if err == nil {
 		return nil
 	}
 	failure := c.Status().LastError
-	if rollback := c.launch(prevOpts, since, up, down, tier, ready); rollback != nil {
-		return c.failedRebuild(err, rollback)
+	if rollback := c.launch(recovery.opts, recovery.since, recovery.up, recovery.down, recovery.tier, recovery.ready, probe); rollback != nil {
+		return c.failedRebuild(err, rollback, recovery)
+	}
+	if recovery.ready != nil {
+		c.ready = recovery.ready
 	}
 	c.update(c.current, func(st *Status) { st.LastError = failure })
 	return err
+}
+
+func (c *Controller) recoverySnapshot(s *session, ready func() error) *guardedRecoveryState {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return &guardedRecoveryState{
+		opts: s.current(), since: c.status.ConnectedSince,
+		up: s.up.Load(), down: s.down.Load(), tier: c.status.Tier, ready: ready,
+	}
 }
 
 func (c *Controller) protectReplacement() error {
@@ -871,24 +1266,158 @@ func (c *Controller) releaseTUNGuard() error {
 	return err
 }
 
-func (c *Controller) failedRebuild(err, rollback error) error {
+func (c *Controller) failedRebuild(err, rollback error, recovery *guardedRecoveryState) error {
 	if c.tunGuard == nil {
 		c.notifyStopped()
 		return err
 	}
-	message := "Pipe couldn't restore the TUN connection. Network traffic is paused. Reconnect or disconnect to continue."
+	c.cancelGuardedRetry()
+	if c.guardedRecovery == nil {
+		c.guardedRecovery = recovery
+	}
+	if len(c.guardedRetrySchedule) > 0 {
+		c.scheduleGuardedRetry(0, c.guardedRetryGen)
+	}
+	return c.reportGuardedFailure(errors.Join(err, rollback))
+}
+
+const guardedRebuildMessage = "Pipe couldn't restore the TUN connection. Network traffic is paused. Reconnect or disconnect to continue."
+
+// guardedRebuildError keeps readiness errors inspectable by callers while
+// showing the actionable guarded message in status and logs.
+type guardedRebuildError struct{ cause error }
+
+func (e guardedRebuildError) Error() string { return guardedRebuildMessage }
+func (e guardedRebuildError) Unwrap() error { return e.cause }
+
+func (c *Controller) reportGuardedFailure(err error) error {
 	if c.settings.RawErrors {
-		err = fmt.Errorf("%s %w", message, errors.Join(err, rollback))
+		err = fmt.Errorf("%s %w", guardedRebuildMessage, err)
 	} else {
-		err = errors.New(message)
+		err = guardedRebuildError{cause: err}
 	}
 	c.stateMu.Lock()
-	c.status.LastError = err.Error()
+	c.status.State, c.status.LastError = StateError, err.Error()
+	c.status.Tier, c.status.ConnectedSince, c.status.LatencyMs = "", nil, nil
 	c.status.UpRate, c.status.DownRate = 0, 0
-	c.status.TUNIPv6 = true
+	c.status.Guarded, c.status.TUNIPv6 = true, true
 	c.stateMu.Unlock()
 	c.event(logring.Error, "%s", err)
 	return err
+}
+
+func (c *Controller) cancelGuardedRetry() {
+	c.cancelActiveRetry()
+	if c.guardedRetryTimer != nil {
+		c.guardedRetryTimer.Stop()
+		c.guardedRetryTimer = nil
+	}
+	c.guardedRetryGen++
+}
+
+func (c *Controller) cancelActiveRetry() {
+	c.retryMu.Lock()
+	defer c.retryMu.Unlock()
+	if c.retryCancel != nil {
+		c.retryCancel()
+		c.retryCancel = nil
+	}
+}
+
+// detachRetry serializes cancellation and the handoff to a live session.
+func (c *Controller) detachRetry(attemptCtx context.Context, stopCancel func() bool) bool {
+	c.retryMu.Lock()
+	defer c.retryMu.Unlock()
+	if attemptCtx.Err() != nil || !stopCancel() {
+		return false
+	}
+	c.retryCancel = nil
+	return true
+}
+
+// closeRetrying tears down the unpublished engine while c.mu is held.
+func (c *Controller) closeRetrying() error {
+	s := c.retrying
+	if s == nil {
+		return nil
+	}
+	c.retrying = nil
+	return s.close()
+}
+
+func (c *Controller) scheduleGuardedRetry(attempt int, gen uint64) {
+	c.guardedRetryTimer = time.AfterFunc(c.guardedRetrySchedule[attempt], func() {
+		c.runGuardedRetry(attempt, gen)
+	})
+}
+
+func (c *Controller) canRetry(gen uint64) bool {
+	return gen == c.guardedRetryGen && c.tunGuard != nil && c.current == nil
+}
+
+func (c *Controller) runGuardedRetry(attempt int, gen uint64) {
+	c.mu.Lock()
+	recovery := c.guardedRecovery
+	if !c.canRetry(gen) || recovery == nil {
+		c.mu.Unlock()
+		return
+	}
+	c.guardedRetryTimer = nil
+	c.event(logring.Info, "Retrying TUN connection (%d/%d)...", attempt+1, len(c.guardedRetrySchedule))
+	netIPv6, lanDNS := c.checkIPv6(), c.landDNSServers
+	detector := c.prepareSession(recovery.opts)
+	attemptCtx, attemptCancel := context.WithCancel(context.Background())
+	defer attemptCancel()
+	c.retryMu.Lock()
+	c.retryCancel = attemptCancel
+	c.retryMu.Unlock()
+	c.mu.Unlock()
+
+	s, stopCancel, err := c.buildForContext(attemptCtx, recovery.opts, netIPv6, lanDNS)
+	c.mu.Lock()
+	if !c.canRetry(gen) || attemptCtx.Err() != nil {
+		c.mu.Unlock()
+		if s != nil {
+			_ = s.close()
+		}
+		return
+	}
+	if err == nil {
+		err = c.startSession(s)
+	}
+	if err == nil {
+		c.retrying = s
+		c.mu.Unlock()
+		if recovery.ready != nil && attemptCtx.Err() == nil && s.ctx.Err() == nil {
+			err = recovery.ready()
+		}
+		c.mu.Lock()
+		if !c.canRetry(gen) || c.retrying != s || attemptCtx.Err() != nil {
+			c.mu.Unlock()
+			_ = s.close()
+			return
+		}
+		if err == nil && !c.detachRetry(attemptCtx, stopCancel) {
+			c.mu.Unlock()
+			_ = s.close()
+			return
+		}
+		c.retrying = nil
+	}
+	defer c.mu.Unlock()
+	if err == nil {
+		c.ready = recovery.ready
+		c.commitSession(s, detector, recovery.since, recovery.up, recovery.down, recovery.tier, false)
+		return
+	}
+	c.cancelActiveRetry()
+	if s != nil {
+		err = errors.Join(err, s.close())
+	}
+	c.reportGuardedFailure(err)
+	if next := attempt + 1; next < len(c.guardedRetrySchedule) {
+		c.scheduleGuardedRetry(next, gen)
+	}
 }
 
 func (c *Controller) enableAuto(s *session) error {
@@ -901,6 +1430,7 @@ func (c *Controller) enableAuto(s *session) error {
 	}
 	ctl, err := failover.New(failover.Options{
 		Tiers:          failover.Available(s.opts.Profile.CDN != ""),
+		TrafficNow:     c.trafficNow,
 		ExtraProbeTime: extraProbeTime,
 		Probe: func(ctx context.Context, tier failover.Tier, burst bool) (bool, error) {
 			stalled, latency, via, err := s.engine.ProbeLatency(ctx, string(tier), burst)

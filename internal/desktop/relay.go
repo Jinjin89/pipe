@@ -45,7 +45,7 @@ func (s *Server) putProfileRelay(r *http.Request) (any, error) {
 	relay.Code = parsed.String()
 	data := s.store.Snapshot()
 	var apply func() error
-	if name == data.Active && relay.enabledCode() != data.relayFor(name, profile.Host).enabledCode() && running(s.active().Status()) {
+	if name == data.Active && relay.enabledCode() != data.relayFor(name, profile.Host).enabledCode() && s.sessionActive(s.active().Status()) {
 		if s.getVia() == viaTUN {
 			if err := s.needHelper(); err != nil {
 				return nil, err

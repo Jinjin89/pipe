@@ -5,6 +5,7 @@
 package sysdns
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,7 +44,8 @@ func HoldRestore() func() {
 }
 
 // Backend owns platform DNS settings. Saved state is opaque JSON owned by the
-// platform implementation.
+// platform implementation. CurrentServers and SavedServers may run concurrently
+// with the mutating operations.
 type Backend interface {
 	Capture() (json.RawMessage, error)
 	Extend(saved json.RawMessage) (json.RawMessage, error)
@@ -54,11 +56,22 @@ type Backend interface {
 	SavedServers(saved json.RawMessage) []netip.AddrPort
 }
 
+type setContextBackend interface {
+	CaptureContext(ctx context.Context) (json.RawMessage, error)
+	ExtendContext(ctx context.Context, saved json.RawMessage) (json.RawMessage, error)
+	ApplyContext(ctx context.Context, saved json.RawMessage, allowSkip bool) error
+}
+
+type fingerprintBackend interface {
+	applyWithFingerprint(ctx context.Context, saved json.RawMessage, applied *appliedFingerprint) error
+}
+
 // Manager applies system DNS while a TUN session is running.
 type Manager struct {
 	mu        sync.Mutex
 	backend   Backend
 	armedPath string
+	applied   appliedFingerprint
 }
 
 type armedFile struct {
@@ -79,14 +92,26 @@ func (m *Manager) Supported() bool { return m.backend != nil }
 // Set saves the original DNS settings before pointing every enabled service at
 // Pipe's resolver. Repeated calls preserve the first snapshot.
 func (m *Manager) Set() error {
+	return m.SetContext(context.Background())
+}
+
+// SetContext applies system DNS with cancellation. If cancellation interrupts
+// an apply, the armed snapshot is retained for Restore or Repair.
+func (m *Manager) SetContext(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.backend == nil {
 		return nil
 	}
 	var saved json.RawMessage
 	data, err := sysproxy.ReadPrivateLimit(m.armedPath, 64<<10)
 	wasArmed := err == nil
+	if !wasArmed {
+		m.applied = appliedFingerprint{}
+	}
 	if wasArmed {
 		var existing armedFile
 		if json.Unmarshal(data, &existing) != nil || len(existing.Saved) == 0 {
@@ -96,18 +121,33 @@ func (m *Manager) Set() error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if saved == nil {
-		saved, err = m.backend.Capture()
-		if err != nil {
-			return err
-		}
-	} else {
-		saved, err = m.backend.Extend(saved)
-		if err != nil {
-			return err
+	capture, extend, apply := m.backend.Capture, m.backend.Extend, m.backend.Apply
+	if backend, ok := m.backend.(setContextBackend); ok {
+		capture = func() (json.RawMessage, error) { return backend.CaptureContext(ctx) }
+		extend = func(saved json.RawMessage) (json.RawMessage, error) { return backend.ExtendContext(ctx, saved) }
+		if withFingerprint, ok := backend.(fingerprintBackend); ok {
+			apply = func(saved json.RawMessage) error {
+				return withFingerprint.applyWithFingerprint(ctx, saved, &m.applied)
+			}
+		} else {
+			apply = func(saved json.RawMessage) error { return backend.ApplyContext(ctx, saved, false) }
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if saved == nil {
+		saved, err = capture()
+	} else {
+		saved, err = extend(saved)
+	}
+	if err != nil {
+		return err
+	}
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, err = json.Marshal(armedFile{Saved: saved})
 		if err != nil {
 			return err
@@ -115,12 +155,19 @@ func (m *Manager) Set() error {
 		if err := writeArmedFile(m.armedPath, data); err != nil {
 			return fmt.Errorf("save previous DNS settings: %w", err)
 		}
-		err = m.backend.Apply(saved)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err = apply(saved)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			m.applied = appliedFingerprint{}
+			return ctxErr
+		}
 		if err == nil {
 			return nil
 		}
 		if errors.Is(err, errDNSServicesChanged) && attempt < 2 {
-			extended, extErr := m.backend.Extend(saved)
+			extended, extErr := extend(saved)
 			if extErr != nil {
 				err = errors.Join(err, extErr)
 			} else {
@@ -133,6 +180,9 @@ func (m *Manager) Set() error {
 		}
 		restoreProtection.RLock()
 		defer restoreProtection.RUnlock()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if restoreProtection.guards != 0 {
 			return err
 		}
@@ -158,6 +208,7 @@ func (m *Manager) Repair() error {
 }
 
 func (m *Manager) restoreLocked(onlyIfApplied bool) error {
+	m.applied = appliedFingerprint{}
 	if m.backend == nil || m.armedPath == "" {
 		return nil
 	}
@@ -213,11 +264,11 @@ func (m *Manager) saveRemaining(original, remaining json.RawMessage, restoreErr 
 // is used only when the active service has no usable server after Pipe's
 // resolver is removed.
 func (m *Manager) Servers() []netip.AddrPort {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.backend == nil {
 		return nil
 	}
+
+	// Atomic replacement lets readers see a complete snapshot during Set or Restore.
 	var saved json.RawMessage
 	if data, err := sysproxy.ReadPrivateLimit(m.armedPath, 64<<10); err == nil {
 		var file armedFile
