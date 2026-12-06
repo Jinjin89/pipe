@@ -1144,6 +1144,43 @@ type leaseTestHelper struct {
 func (h *leaseTestHelper) Start(opts clientctl.Options) error { return h.start(opts) }
 func (h *leaseTestHelper) HoldSession()                       { h.holds++ }
 
+type pendingStartHelper struct {
+	*fakeHelper
+	started chan<- context.Context
+	release <-chan struct{}
+}
+
+func (h *pendingStartHelper) StartContext(ctx context.Context, opts clientctl.Options) error {
+	if err := h.fakeCtl.Start(opts); err != nil {
+		return err
+	}
+	h.started <- ctx
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.release:
+		return errors.New("test released the pending start")
+	}
+}
+
+type preflightTestHelper struct {
+	*fakeHelper
+	probe func(context.Context) helper.Info
+}
+
+func (h *preflightTestHelper) Info() helper.Info { return h.InfoContext(context.Background()) }
+
+func (h *preflightTestHelper) InfoContext(ctx context.Context) helper.Info { return h.probe(ctx) }
+
+type statusProbeHelper struct {
+	*fakeHelper
+	probe func(context.Context) clientctl.Status
+}
+
+func (h *statusProbeHelper) Status() clientctl.Status { return h.StatusContext(context.Background()) }
+
+func (h *statusProbeHelper) StatusContext(ctx context.Context) clientctl.Status { return h.probe(ctx) }
+
 type guardedEditHelper struct {
 	*fakeHelper
 	status        *clientctl.Status
@@ -1356,6 +1393,400 @@ func TestTUNStartTracksOwnershipBeforeRPCAndReconcilesError(t *testing.T) {
 				t.Fatalf("unexpected hold count %d after Start", remote.holds)
 			}
 		})
+	}
+}
+
+func TestTUNConnectCanceledByDisconnectOrClose(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		switchFromProxy bool
+		shutdown        func(*Server) error
+	}{
+		{"connect/disconnect", false, (*Server).Disconnect},
+		{"connect/close", false, (*Server).Close},
+		{"settings switch/disconnect", true, (*Server).Disconnect},
+		{"settings switch/close", true, (*Server).Close},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, h := newTUNEnv(t, helper.StateOK)
+			started, release := make(chan context.Context, 1), make(chan struct{})
+			defer close(release)
+			e.srv.cfg.Helper = &pendingStartHelper{fakeHelper: h, started: started, release: release}
+			connect := e.srv.Connect
+			if tc.switchFromProxy {
+				if err := e.srv.Connect(); err != nil {
+					t.Fatal(err)
+				}
+				connect = func() error { return e.srv.SetTUN(true) }
+			} else if err := e.srv.SetTUN(true); err != nil {
+				t.Fatal(err)
+			}
+			connected := make(chan error, 1)
+			go func() { connected <- connect() }()
+			select {
+			case <-started:
+			case err := <-connected:
+				t.Fatalf("Connect returned %v before entering StartContext", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Connect did not enter Helper.StartContext")
+			}
+			stopped := make(chan error, 1)
+			go func() { stopped <- tc.shutdown(e.srv) }()
+			select {
+			case err := <-connected:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Connect error = %v, want cancellation", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Connect remained blocked after shutdown began")
+			}
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown remained blocked after Connect returned")
+			}
+			if st := h.Status(); h.stops != 1 || !tunStopped(st) || e.srv.getVia() != "" {
+				t.Fatalf("Helper stops = %d, status = %+v, via = %q", h.stops, st, e.srv.getVia())
+			}
+			if tc.switchFromProxy {
+				if e.srv.Settings().TUN || len(e.ctl.started) != 1 || len(h.applied) != 0 || e.ctl.Status().State != clientctl.StateOff || e.proxy.state != "orig" {
+					t.Fatal("canceled switch failed to restore settings or reapplied a live session")
+				}
+			}
+		})
+	}
+}
+
+func TestTUNPreflightStatusAndCancellation(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		updateSettings bool
+		startProxy     bool
+		state, via     string
+	}{
+		{"connect", false, false, clientctl.StateConnecting, viaTUN},
+		{"switch from proxy", true, true, clientctl.StateOn, viaProxy},
+		{"enable while off", true, false, clientctl.StateOff, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e, h := newTUNEnv(t, helper.StateOK)
+			if test.startProxy {
+				if err := e.srv.Connect(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			connect := e.srv.Connect
+			if test.updateSettings {
+				next := e.srv.Settings()
+				next.TUN = true
+				connect = func() error { _, err := e.srv.updateSettings(next); return err }
+			} else if err := e.srv.SetTUN(true); err != nil {
+				t.Fatal(err)
+			}
+			started, release := make(chan context.Context, 1), make(chan struct{})
+			defer close(release)
+			var probes atomic.Int32
+			e.srv.cfg.Helper = &preflightTestHelper{fakeHelper: h, probe: func(ctx context.Context) helper.Info {
+				if probes.Add(1) == 1 {
+					started <- ctx
+					select {
+					case <-ctx.Done():
+						return helper.Info{State: helper.StateError, Note: ctx.Err().Error()}
+					case <-release:
+					}
+				}
+				return h.Info()
+			}}
+			select {
+			case <-e.srv.Changes():
+			default:
+			}
+			done := make(chan error, 1)
+			go func() { done <- connect() }()
+			select {
+			case infoCtx := <-started:
+				if infoCtx.Done() == nil {
+					t.Error("preflight got an uncancellable context")
+				}
+			case err := <-done:
+				t.Fatalf("connect returned before Helper preflight: %v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Helper preflight did not start")
+			}
+			if test.state == clientctl.StateConnecting {
+				select {
+				case <-e.srv.Changes():
+				default:
+					t.Error("pending Connect did not notify the menu before preflight")
+				}
+			}
+			snapshot := make(chan StatusResponse, 1)
+			go func() { snapshot <- e.srv.Snapshot() }()
+			select {
+			case st := <-snapshot:
+				if st.State != test.state || st.Via != test.via || st.Mode != config.Smart || st.TierPreference != "auto" || st.Routes == nil {
+					t.Fatalf("Snapshot during preflight = %+v, want state=%q via=%q", st, test.state, test.via)
+				}
+				st.Routes["test"] = clientctl.RouteLatency{Ms: 1}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Snapshot waited behind Helper preflight")
+			}
+			e.client.Timeout = 2 * time.Second
+			resp, st := e.api("GET", "/api/status", "")
+			routes, routesOK := st["routes"].(map[string]any)
+			if resp.StatusCode != http.StatusOK || st["state"] != test.state || st["via"] != test.via || !routesOK || len(routes) != 0 {
+				t.Fatalf("status during preflight returned %d %+v", resp.StatusCode, st)
+			}
+			if resp, st := e.api("POST", "/api/disconnect", ""); resp.StatusCode != http.StatusOK || st["state"] != clientctl.StateOff {
+				t.Fatalf("Disconnect returned %d %+v", resp.StatusCode, st)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("preflight error = %v, want cancellation", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("preflight did not finish after Disconnect")
+			}
+			if len(h.started) != 0 {
+				t.Fatal("canceled preflight reached Helper Start")
+			}
+		})
+	}
+}
+
+func TestDisconnectCancelsTUNReattachmentStatus(t *testing.T) {
+	e, h := newTUNEnv(t, helper.StateOK)
+	if err := e.srv.SetTUN(true); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan context.Context, 1), make(chan struct{})
+	defer close(release)
+	var calls atomic.Int32
+	e.srv.cfg.Helper = &statusProbeHelper{fakeHelper: h, probe: func(ctx context.Context) clientctl.Status {
+		if calls.Add(1) == 1 {
+			started <- ctx
+			select {
+			case <-ctx.Done():
+				// A reply can race with cancellation. It must not reattach.
+				return clientctl.Status{State: clientctl.StateOn}
+			case <-release:
+			}
+		}
+		return h.Status()
+	}}
+	connected := make(chan error, 1)
+	go func() { connected <- e.srv.Connect() }()
+	select {
+	case ctx := <-started:
+		if ctx.Done() == nil {
+			t.Error("reattachment got an uncancellable status context")
+		}
+	case err := <-connected:
+		t.Fatalf("Connect returned before reattachment status: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Connect did not reach reattachment status")
+	}
+	e.client.Timeout = 2 * time.Second
+	if resp, st := e.api("POST", "/api/disconnect", ""); resp.StatusCode != http.StatusOK || st["state"] != clientctl.StateOff {
+		t.Fatalf("Disconnect returned %d %+v", resp.StatusCode, st)
+	}
+	select {
+	case err := <-connected:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Connect error = %v, want cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Connect remained blocked in reattachment status")
+	}
+	if h.stops != 0 || len(h.started) != 0 || e.srv.getVia() != "" {
+		t.Fatalf("canceled status changed ownership, starts=%d stops=%d via=%q", len(h.started), h.stops, e.srv.getVia())
+	}
+}
+
+func snapshotPromptly(t *testing.T, s *Server) StatusResponse {
+	t.Helper()
+	snapshot := make(chan StatusResponse, 1)
+	go func() { snapshot <- s.Snapshot() }()
+	select {
+	case st := <-snapshot:
+		return st
+	case <-time.After(2 * time.Second):
+		t.Fatal("Snapshot waited for the lifecycle lock")
+		return StatusResponse{}
+	}
+}
+
+func TestReattachedSnapshotPreservesNewerHelperInfo(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		state string
+	}{
+		{"indeterminate at startup", clientctl.StateError},
+		{"already known when running", clientctl.StateOn},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			want := helper.Info{State: helper.StateNewer, Version: "10.0.0", Note: helper.ErrNewer.Error()}
+			h := &fakeHelper{fakeCtl: &fakeCtl{}, info: want}
+			if test.state == clientctl.StateError {
+				h.state = test.state
+			}
+			cfg := newEnv(t).srv.cfg
+			cfg.Helper = h
+			s := NewServer(cfg)
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if test.state == clientctl.StateOn {
+				if got := s.Snapshot().Helper; got != want {
+					t.Fatalf("initial Helper info = %+v, want %+v", got, want)
+				}
+				h.mu.Lock()
+				h.state = test.state
+				h.mu.Unlock()
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if test.state == clientctl.StateOn {
+				if _, reattached := s.reattachTUNLocked(); !reattached {
+					t.Fatal("running Helper did not reattach")
+				}
+			}
+			if st := snapshotPromptly(t, s); st.State != test.state || st.Via != viaTUN || st.Helper != want {
+				t.Fatalf("contended Snapshot = %+v, want state %q via %q and Helper %+v", st, test.state, viaTUN, want)
+			}
+		})
+	}
+}
+
+func TestFirstSnapshotReportsReattachedTUNDuringSettings(t *testing.T) {
+	e, h := newTUNEnv(t, helper.StateOK)
+	if err := e.srv.SetTUN(true); err != nil {
+		t.Fatal(err)
+	}
+	h.state = clientctl.StateOn
+	blocked, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	var calls atomic.Int32
+	cfg := e.srv.cfg
+	cfg.Helper = &statusProbeHelper{fakeHelper: h, probe: func(context.Context) clientctl.Status {
+		if calls.Add(1) == 2 {
+			close(blocked)
+			<-release
+		}
+		return h.Status()
+	}}
+	created := make(chan *Server, 1)
+	go func() { created <- NewServer(cfg) }()
+	var s *Server
+	select {
+	case s = <-created:
+	case <-blocked:
+		t.Fatal("startup made a second status RPC to seed the cache")
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup did not reattach the Helper")
+	}
+	next := s.Settings()
+	next.LogDetail = "connections"
+	updated := make(chan error, 1)
+	go func() { _, err := s.updateSettings(next); updated <- err }()
+	select {
+	case <-blocked:
+	case err := <-updated:
+		t.Fatalf("settings update returned before status: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("settings update did not take the lifecycle lock")
+	}
+	if st := snapshotPromptly(t, s); st.State != clientctl.StateOn || st.Via != viaTUN || st.Helper.State != helper.StateOK {
+		t.Fatalf("first Snapshot during settings update = %+v", st)
+	}
+	finish()
+	select {
+	case err := <-updated:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("settings update did not finish")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloneStatusResponseCopiesMutableFields(t *testing.T) {
+	resp := StatusResponse{
+		Status: clientctl.Status{
+			IPv6Available: new(true), LatencyMs: new(int64(1)), ConnectedSince: new(time.Now()),
+			Routes: map[string]clientctl.RouteLatency{"fast": {Ms: 1}},
+		},
+		Measurement: &profileTestResponse{Routes: map[string]profileLatency{"fast": {Ms: 1}}},
+	}
+	clone := cloneStatusResponse(resp)
+	*clone.IPv6Available = false
+	*clone.LatencyMs = 0
+	*clone.ConnectedSince = time.Time{}
+	clone.Routes["fast"] = clientctl.RouteLatency{}
+	clone.Measurement.Routes["fast"] = profileLatency{}
+	clone.Measurement.ExitCountry = "US"
+	if !*resp.IPv6Available || *resp.LatencyMs != 1 || resp.ConnectedSince.IsZero() || resp.Routes["fast"].Ms != 1 ||
+		resp.Measurement.Routes["fast"].Ms != 1 || resp.Measurement.ExitCountry != "" {
+		t.Fatalf("mutating a status clone changed the original: %+v", resp)
+	}
+}
+
+func TestTUNConnectPublishesPendingStatus(t *testing.T) {
+	e, h := newTUNEnv(t, helper.StateOK)
+	started, release := make(chan context.Context, 1), make(chan struct{})
+	defer close(release)
+	e.srv.cfg.Helper = &pendingStartHelper{fakeHelper: h, started: started, release: release}
+	if err := e.srv.SetTUN(true); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		e.srv.mu.Lock()
+		defer e.srv.mu.Unlock()
+		if st := snapshotPromptly(t, e.srv); st.State != clientctl.StateOff || st.Via != "" || st.Mode != config.Smart {
+			t.Fatalf("first Snapshot during lifecycle contention = %+v", st)
+		}
+	}()
+	select {
+	case <-e.srv.Changes():
+	default:
+	}
+	connected := make(chan error, 1)
+	go func() { connected <- e.srv.Connect() }()
+	select {
+	case <-started:
+	case err := <-connected:
+		t.Fatalf("Connect returned %v before entering StartContext", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Connect did not enter Helper.StartContext")
+	}
+	select {
+	case <-e.srv.Changes():
+	default:
+		t.Error("pending Connect did not notify status readers")
+	}
+	if st := snapshotPromptly(t, e.srv); st.State != clientctl.StateConnecting || st.Via != viaTUN || st.Mode != config.Smart ||
+		st.TierPreference != "auto" || st.Profile != "phone" || st.Server != "example.com" || st.Routes == nil || len(st.Routes) != 0 {
+		t.Fatalf("pending Snapshot returned %+v", st)
+	}
+	e.client.Timeout = 2 * time.Second
+	if resp, st := e.api("GET", "/api/status", ""); resp.StatusCode != http.StatusOK || st["state"] != clientctl.StateConnecting || st["via"] != viaTUN {
+		t.Fatalf("pending status returned %d %+v", resp.StatusCode, st)
+	}
+	if resp, st := e.api("POST", "/api/disconnect", ""); resp.StatusCode != http.StatusOK || st["state"] != clientctl.StateOff {
+		t.Fatalf("Disconnect returned %d %+v", resp.StatusCode, st)
+	}
+	if st := e.srv.Snapshot(); st.State != clientctl.StateOff || st.Via != "" {
+		t.Fatalf("Snapshot retained pending state after Disconnect: %+v", st)
 	}
 }
 

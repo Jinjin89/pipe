@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1003,24 +1004,206 @@ func TestWakeStrandedDefaultRebuildsOncePerEventWithoutProbe(t *testing.T) {
 				t.Fatalf("got %d engines and %d probes, want %d engines and only the foreground connect probe", h.engineCount(), len(probes), wantEngines)
 			}
 		}
-		advance(time.Minute)
+		advance(h.c.strandedDefaultDelay) // The first poll observes the host route.
 		check(1)
-		wakes <- time.Minute
-		advance(2 * h.c.strandedDefaultDelay)
+		advance(h.c.strandedDefaultDelay)
 		check(2)
-		advance(2 * time.Minute)
+		advance(time.Minute)
 		check(2)
 		wakes <- time.Minute
 		advance(2 * h.c.strandedDefaultDelay)
 		check(3)
+		advance(2 * time.Minute)
+		check(3)
+		wakes <- time.Minute
+		advance(2 * h.c.strandedDefaultDelay)
+		check(4)
 		hostRoute.Store(false)
 		advance(h.c.strandedDefaultDelay)
-		check(3)
+		check(4)
 		hostRoute.Store(true)
 		advance(2 * h.c.strandedDefaultDelay)
-		check(4)
+		check(5)
 		advance(time.Minute)
-		check(4)
+		check(5)
+	})
+}
+
+func TestHealthyColdStartSkipsStrandedDefaultRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		injectWake(h.c)
+		h.c.networkIPv6 = func() bool { return false }
+		h.next = func(e *fakeEngine) { e.uplink = "en0" }
+		var hostChecks atomic.Int32
+		h.c.hostHasIPv4Default = func() bool {
+			hostChecks.Add(1)
+			return true
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if st := h.c.Status(); hostChecks.Load() != 0 || h.engineCount() != 1 || st.State != StateOn || st.Guarded {
+			t.Fatalf("healthy start made %d host route checks and started %d engines: %+v", hostChecks.Load(), h.engineCount(), st)
+		}
+	})
+}
+
+func TestStrandedDefaultRetriesGuardPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recovers bool
+	}{
+		{"guard becomes available", true},
+		{"retry budget exhausted", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				wakes := injectWake(h.c)
+				h.c.wakeEvery = time.Second
+				h.c.strandedDefaultDelay = 3 * time.Second
+				h.c.strandedPreflightRetrySchedule = []time.Duration{2 * time.Second, 3 * time.Second, 4 * time.Second}
+				h.c.hostHasIPv4Default = func() bool { return true }
+				var ipv6Available atomic.Bool
+				h.c.networkIPv6 = ipv6Available.Load
+				h.c.settings.RawErrors = true
+				var guardAttempts, guardCloses atomic.Int32
+				var guardAvailable atomic.Bool
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					guardAttempts.Add(1)
+					if !guardAvailable.Load() {
+						return nil, errors.New("fixture guard route conflict")
+					}
+					return testGuard(func() error {
+						guardCloses.Add(1)
+						return nil
+					}), nil
+				}
+				probes := make(chan time.Duration, 8)
+				h.next = func(e *fakeEngine) { e.probeBudget = probes }
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				advance := func(d time.Duration) {
+					time.Sleep(d)
+					synctest.Wait()
+				}
+				original := h.engine(0)
+				checkOriginal := func(wantAttempts int32) {
+					t.Helper()
+					if st := h.c.Status(); guardAttempts.Load() != wantAttempts || h.engineCount() != 1 || original.closed.Load() ||
+						st.State != StateOn || st.Guarded {
+						t.Fatalf("guard attempts = %d, want %d, engines = %d, status = %+v", guardAttempts.Load(), wantAttempts, h.engineCount(), st)
+					}
+				}
+
+				advance(h.c.wakeEvery + h.c.strandedDefaultDelay)
+				checkOriginal(1)
+				for index, delay := range h.c.strandedPreflightRetrySchedule {
+					advance(delay - h.c.wakeEvery)
+					checkOriginal(int32(index + 1))
+					if tc.recovers && index == len(h.c.strandedPreflightRetrySchedule)-1 {
+						guardAvailable.Store(true)
+					}
+					advance(h.c.wakeEvery)
+				}
+				const maxAttempts = 4
+				advance(time.Minute)
+				wantAttempts := int32(maxAttempts)
+				if !tc.recovers {
+					checkOriginal(wantAttempts)
+					// A first IPv6 change during this outage inherits the exhausted budget.
+					ipv6Available.Store(true)
+					original.resets()
+					synctest.Wait()
+					checkOriginal(wantAttempts)
+					ipv6Available.Store(false)
+					original.resets()
+					synctest.Wait()
+					// An exhausted opportunity stays idle until a new wake. The
+					// new opportunity gets its own preflight retry budget.
+					wakes <- time.Minute
+					advance(h.c.wakeEvery + h.c.strandedDefaultDelay)
+					wantAttempts++
+					checkOriginal(wantAttempts)
+					guardAvailable.Store(true)
+					advance(h.c.strandedPreflightRetrySchedule[0])
+					wantAttempts++
+				}
+				advance(time.Minute)
+				if st := h.c.Status(); guardAttempts.Load() != wantAttempts || guardCloses.Load() != 1 || h.engineCount() != 2 ||
+					!original.closed.Load() || len(probes) != 1 || st.State != StateOn || st.Guarded {
+					t.Fatalf("after recovery: guard attempts = %d, guard closes = %d, engines = %d, probes = %d, status = %+v",
+						guardAttempts.Load(), guardCloses.Load(), h.engineCount(), len(probes), st)
+				}
+				if messages := h.messages(); !strings.Contains(messages, "Rebuilding session to recover the missing uplink") ||
+					!strings.Contains(messages, "Stranded uplink rebuild preflight failed") || !strings.Contains(messages, "fixture guard route conflict") {
+					t.Fatalf("missing stranded recovery logs:\n%s", messages)
+				}
+			})
+		})
+	}
+}
+
+func TestStrandedDefaultBackoffDelaysIPv6Replacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		injectWake(h.c)
+		h.c.wakeEvery = time.Second
+		h.c.strandedDefaultDelay = 2 * time.Second
+		const backoff = 8*time.Second + 250*time.Millisecond
+		h.c.strandedPreflightRetrySchedule = []time.Duration{backoff}
+		h.c.hostHasIPv4Default = func() bool { return true }
+		var available atomic.Bool
+		h.c.networkIPv6 = available.Load
+		var guardAttempts atomic.Int32
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			if guardAttempts.Add(1) == 1 {
+				return nil, errors.New("fixture guard route conflict")
+			}
+			return testGuard(func() error { return nil }), nil
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		time.Sleep(h.c.wakeEvery + h.c.strandedDefaultDelay)
+		synctest.Wait()
+		if guardAttempts.Load() != 1 || h.engineCount() != 1 {
+			t.Fatal("first stranded recovery did not fail during guard preflight")
+		}
+		available.Store(true)
+		h.engine(0).resets()
+		synctest.Wait()
+		time.Sleep(backoff - time.Millisecond)
+		synctest.Wait()
+		if guardAttempts.Load() != 1 || h.engineCount() != 1 {
+			t.Fatal("IPv6 change tried guard preflight before the shared deadline")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if guardAttempts.Load() != 2 || h.engineCount() != 2 || !engineHasIPv6(h.engine(1)) {
+			t.Fatal("IPv6 change did not replace the stranded engine at the shared deadline")
+		}
+		time.Sleep(h.c.wakeEvery + h.c.strandedDefaultDelay)
+		synctest.Wait()
+		if guardAttempts.Load() != 3 || h.engineCount() != 3 {
+			t.Fatal("IPv6 replacement lost the pending stranded recovery")
+		}
 	})
 }
 
@@ -1230,6 +1413,352 @@ func TestStartWithReadyErrorClosesEngine(t *testing.T) {
 	if !errors.Is(err, want) || h.c.Status().State != StateError || !h.engine(0).closed.Load() {
 		t.Fatalf("start returned %v with status %+v", err, h.c.Status())
 	}
+}
+
+func TestInitialDNSReadinessRetries(t *testing.T) {
+	noServices := fmt.Errorf("set system DNS: %w", sysdns.ErrNoNetworkServices)
+	servicesChanged := fmt.Errorf("identify Wi-Fi: %w", sysdns.ErrServicesChanged)
+	permanent := errors.New("could not write DNS settings")
+	for _, tc := range []struct {
+		name      string
+		waits     int
+		retryErr  error
+		lastError error
+		wantState string
+	}{
+		{"services become available", 2, noServices, nil, StateOn},
+		{"service identity settles", 1, servicesChanged, nil, StateOn},
+		{"retry budget exhausted", 5, noServices, noServices, StateError},
+		{"service identity retry budget exhausted", 5, servicesChanged, servicesChanged, StateError},
+		{"different error ends retries", 1, noServices, permanent, StateError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				h.c.networkIPv6 = func() bool { return false }
+				o := opts()
+				o.TUN = true
+				var calls atomic.Int32
+				done := make(chan error, 1)
+				go func() {
+					done <- h.c.StartWithReadyContext(context.Background(), o, func() error {
+						if int(calls.Add(1)) <= tc.waits {
+							return tc.retryErr
+						}
+						return tc.lastError
+					})
+				}()
+				defer h.c.Stop()
+				synctest.Wait()
+				candidate := h.engine(0)
+				for i := range tc.waits {
+					delay := time.Duration(i+1) * time.Second
+					time.Sleep(delay - time.Millisecond)
+					synctest.Wait()
+					if st := h.c.Status(); int(calls.Load()) != i+1 || st.State != StateConnecting || st.Guarded ||
+						!candidate.started.Load() || candidate.closed.Load() {
+						t.Fatalf("before retry %d: readiness calls = %d, status = %+v", i+1, calls.Load(), st)
+					}
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+				}
+				select {
+				case err := <-done:
+					if !errors.Is(err, tc.lastError) {
+						t.Fatalf("start error = %v, want %v", err, tc.lastError)
+					}
+				default:
+					t.Fatal("start did not finish after the final readiness call")
+				}
+				if st := h.c.Status(); int(calls.Load()) != tc.waits+1 || h.engineCount() != 1 || st.State != tc.wantState ||
+					st.Guarded || candidate.closed.Load() != (tc.wantState == StateError) {
+					t.Fatalf("after readiness: calls = %d, engines = %d, candidate closed = %t, status = %+v",
+						calls.Load(), h.engineCount(), candidate.closed.Load(), st)
+				}
+			})
+		})
+	}
+}
+
+func TestInitialDNSReadinessStopCancelsRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		beforeWait bool
+	}{
+		{"during retry delay", false},
+		{"before the first delay is registered", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				h.c.networkIPv6 = func() bool { return false }
+				h.c.initialDNSRetrySchedule = []time.Duration{time.Hour}
+				o := opts()
+				o.TUN = true
+				var calls atomic.Int32
+				release := make(chan struct{})
+				finishReady := sync.OnceFunc(func() { close(release) })
+				started := make(chan error, 1)
+				go func() {
+					started <- h.c.StartWithReady(o, func() error {
+						if calls.Add(1) == 1 && tc.beforeWait {
+							<-release
+						}
+						return sysdns.ErrNoNetworkServices
+					})
+				}()
+				defer h.c.Stop()
+				defer finishReady()
+				synctest.Wait()
+				h.c.retryMu.Lock()
+				gen, waiting := h.c.retryGen, h.c.retryCancel != nil
+				h.c.retryMu.Unlock()
+				if st := h.c.Status(); calls.Load() != 1 || waiting == tc.beforeWait || st.State != StateConnecting {
+					t.Fatalf("before Stop: readiness calls = %d, waiting = %t, status = %+v", calls.Load(), waiting, st)
+				}
+				stopped := make(chan error, 1)
+				before := time.Now()
+				go func() { stopped <- h.c.Stop() }()
+				if tc.beforeWait {
+					// Wait for Stop to invalidate the generation while readiness
+					// still holds the lifecycle lock and no timer is registered.
+					for {
+						h.c.retryMu.Lock()
+						canceled := h.c.retryGen != gen
+						h.c.retryMu.Unlock()
+						if canceled {
+							break
+						}
+						select {
+						case <-deadline.C:
+							t.Fatal("Stop did not cancel readiness before acquiring the lifecycle lock")
+						default:
+							runtime.Gosched()
+						}
+					}
+					finishReady()
+				}
+				select {
+				case err := <-stopped:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-deadline.C:
+					t.Fatal("Stop did not interrupt the retry delay")
+				}
+				if elapsed := time.Since(before); elapsed != 0 {
+					t.Fatalf("Stop took %s of simulated time", elapsed)
+				}
+				if err := <-started; !errors.Is(err, context.Canceled) {
+					t.Fatalf("start error = %v, want cancellation", err)
+				}
+				time.Sleep(2 * time.Hour)
+				synctest.Wait()
+				if st := h.c.Status(); calls.Load() != 1 || h.engineCount() != 1 || h.engine(0).closeCalls.Load() != 1 || st.State != StateOff || st.Guarded {
+					t.Fatalf("after Stop: readiness calls = %d, engines = %d, status = %+v", calls.Load(), h.engineCount(), st)
+				}
+			})
+		})
+	}
+}
+
+type startCheckpointContext struct {
+	context.Context
+	check func()
+}
+
+func (ctx startCheckpointContext) Err() error {
+	ctx.check()
+	return ctx.Context.Err()
+}
+
+func TestStopCancelsAdmittedStartBeforeLaunch(t *testing.T) {
+	// Use a real deadline because Stop waits on the lifecycle lock.
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		h.c.initialDNSRetrySchedule = []time.Duration{time.Hour}
+		entered, release := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		pause := sync.OnceFunc(func() {
+			close(entered)
+			<-release
+		})
+		defer h.c.cancelActiveRetry()
+		defer resume()
+		ctx := startCheckpointContext{Context: context.Background(), check: func() {
+			if h.c.mu.TryLock() {
+				h.c.mu.Unlock()
+				return
+			}
+			pause()
+		}}
+		o := opts()
+		o.TUN = true
+		started := make(chan error, 1)
+		readyCalled := make(chan struct{}, 1)
+		go func() {
+			started <- h.c.StartWithReadyContext(ctx, o, func() error {
+				select {
+				case readyCalled <- struct{}{}:
+				default:
+				}
+				return sysdns.ErrNoNetworkServices
+			})
+		}()
+		synctest.Wait()
+		select {
+		case <-entered:
+		default:
+			t.Fatal("start did not pause with the lifecycle lock held")
+		}
+		h.c.retryMu.Lock()
+		startGen := h.c.retryGen
+		h.c.retryMu.Unlock()
+		before := time.Now()
+		stopped := make(chan error, 1)
+		go func() { stopped <- h.c.Stop() }()
+		for !h.c.isRetryCanceled(startGen) {
+			select {
+			case <-deadline.C:
+				t.Fatal("Stop did not cancel the start before waiting for the lifecycle lock")
+			default:
+				runtime.Gosched()
+			}
+		}
+		resume()
+		select {
+		case err := <-started:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("start error = %v, want cancellation", err)
+			}
+		case <-readyCalled:
+			t.Fatal("readiness ran after Stop canceled the admitted start")
+		case <-deadline.C:
+			t.Fatal("the canceled start did not return")
+		}
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline.C:
+			t.Fatal("Stop remained blocked after startup cancellation")
+		}
+		if st := h.c.Status(); time.Since(before) != 0 || h.engineCount() != 0 || len(readyCalled) != 0 || st.State != StateOff || st.Guarded {
+			t.Fatalf("after Stop: elapsed = %s, engines = %d, readiness called = %t, status = %+v",
+				time.Since(before), h.engineCount(), len(readyCalled) != 0, st)
+		}
+	})
+}
+
+func TestStartWithReadyContextCancelsInitialDNSRetry(t *testing.T) {
+	for _, retryErr := range []error{sysdns.ErrNoNetworkServices, sysdns.ErrServicesChanged} {
+		t.Run(retryErr.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				h.c.networkIPv6 = func() bool { return false }
+				h.c.initialDNSRetrySchedule = []time.Duration{time.Hour}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				o := opts()
+				o.TUN = true
+				var calls atomic.Int32
+				done := make(chan error, 1)
+				go func() {
+					done <- h.c.StartWithReadyContext(ctx, o, func() error {
+						calls.Add(1)
+						return retryErr
+					})
+				}()
+				defer h.c.Stop()
+				synctest.Wait()
+				h.c.retryMu.Lock()
+				waiting := h.c.retryCancel != nil
+				h.c.retryMu.Unlock()
+				if st := h.c.Status(); !waiting || calls.Load() != 1 || st.State != StateConnecting {
+					t.Fatalf("before cancellation: waiting = %t, readiness calls = %d, status = %+v", waiting, calls.Load(), st)
+				}
+				candidate := h.engine(0)
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("start error = %v, want cancellation", err)
+					}
+				default:
+					t.Fatal("startup remained blocked after context cancellation")
+				}
+				h.c.retryMu.Lock()
+				waiting = h.c.retryCancel != nil
+				h.c.retryMu.Unlock()
+				if st := h.c.Status(); waiting || calls.Load() != 1 || candidate.closeCalls.Load() != 1 || h.c.current != nil || st.State != StateError || st.Guarded {
+					t.Fatalf("after cancellation: waiting = %t, readiness calls = %d, engine closes = %d, status = %+v",
+						waiting, calls.Load(), candidate.closeCalls.Load(), st)
+				}
+			})
+		})
+	}
+}
+
+func TestStartWithReadyContextCancelsBeforeCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		beforeReady bool
+	}{
+		{"before readiness", true},
+		{"during successful readiness", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness()
+			h.c.networkIPv6 = func() bool { return false }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.beforeReady {
+				h.next = func(e *fakeEngine) { e.beforeStart = cancel }
+			}
+			readyCalled := false
+			err := h.c.StartWithReadyContext(ctx, opts(), func() error {
+				readyCalled = true
+				cancel()
+				return nil
+			})
+			defer h.c.Stop()
+			if st := h.c.Status(); !errors.Is(err, context.Canceled) || readyCalled == tc.beforeReady || h.engineCount() != 1 ||
+				h.engine(0).closeCalls.Load() != 1 || st.State != StateError {
+				t.Fatalf("start error = %v, readiness called = %t, engines = %d, status = %+v", err, readyCalled, h.engineCount(), st)
+			}
+		})
+	}
+}
+
+func TestStartWithReadyContextKeepsSessionAfterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		h.c.networkIPv6 = func() bool { return false }
+		factory := h.c.newEngine
+		var engineCtx context.Context
+		h.c.newEngine = func(ctx context.Context, o engine.Options) (engineAPI, error) {
+			engineCtx = ctx
+			return factory(ctx, o)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := h.c.StartWithReadyContext(ctx, opts(), nil); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		cancel()
+		synctest.Wait()
+		if st := h.c.Status(); engineCtx.Err() != nil || h.engine(0).closed.Load() || st.State != StateOn {
+			t.Fatalf("after request cancellation: engine context = %v, status = %+v", engineCtx.Err(), st)
+		}
+	})
 }
 
 func TestControllerClientOptions(t *testing.T) {
@@ -2647,6 +3176,682 @@ func TestTUNIPv6DebouncesLossAndGain(t *testing.T) {
 		synctest.Wait()
 		if h.engineCount() != 3 || !engineHasIPv6(h.engine(2)) {
 			t.Fatal("stable IPv6 gain did not rebuild TUN once with IPv6")
+		}
+	})
+}
+
+func TestTUNIPv6RetriesGuardPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wake bool
+	}{
+		{"wake rearms retries", true},
+		{"target flip rearms retries", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				wakes := injectWake(h.c)
+				h.c.wakeEvery, h.c.ipv6Every = time.Second, time.Second
+				h.c.ipv6GainStability = 3 * time.Second
+				h.c.strandedPreflightRetrySchedule = []time.Duration{2 * time.Second, 5 * time.Second, 7 * time.Second}
+				h.next = func(e *fakeEngine) { e.uplink = "en0" }
+				var available, guardAvailable atomic.Bool
+				h.c.networkIPv6 = available.Load
+				var attempts atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					attempts.Add(1)
+					if !guardAvailable.Load() {
+						return nil, errors.New("fixture guard route conflict")
+					}
+					return testGuard(func() error { return nil }), nil
+				}
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				original := h.engine(0)
+				advance := func(delay time.Duration) {
+					time.Sleep(delay)
+					synctest.Wait()
+				}
+				checkOriginal := func(want int32) {
+					t.Helper()
+					if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || original.closed.Load() || st.State != StateOn || st.Guarded {
+						t.Fatalf("attempts = %d, want %d, engines = %d, status = %+v", attempts.Load(), want, h.engineCount(), st)
+					}
+				}
+				available.Store(true)
+				firstAttempt := h.c.ipv6Every + h.c.ipv6GainStability
+				advance(firstAttempt - time.Millisecond)
+				checkOriginal(0)
+				advance(time.Millisecond)
+				want := int32(1)
+				checkOriginal(want)
+				for _, delay := range h.c.strandedPreflightRetrySchedule {
+					advance(max(h.c.ipv6GainStability, delay) - time.Millisecond)
+					checkOriginal(want)
+					advance(time.Millisecond)
+					want++
+					checkOriginal(want)
+				}
+				advance(2*time.Minute + time.Second)
+				checkOriginal(want)
+
+				if tc.wake {
+					wakes <- time.Minute
+				} else {
+					available.Store(false)
+					advance(h.c.ipv6Every)
+					checkOriginal(want)
+					available.Store(true)
+				}
+				advance(firstAttempt)
+				want++
+				checkOriginal(want)
+				guardAvailable.Store(true)
+				advance(max(h.c.ipv6GainStability, h.c.strandedPreflightRetrySchedule[0]))
+				want++
+				advance(2 * time.Minute)
+				if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 2 || !original.closed.Load() || !engineHasIPv6(h.engine(1)) ||
+					st.State != StateOn || st.Guarded || st.IPv6Available == nil || !*st.IPv6Available {
+					t.Fatalf("after rearm: attempts = %d, want %d, engines = %d, status = %+v", attempts.Load(), want, h.engineCount(), st)
+				}
+			})
+		})
+	}
+}
+
+func TestTUNIPv6AndStrandedShareGuardPreflight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		injectWake(h.c)
+		h.c.wakeEvery, h.c.ipv6Every = time.Second, time.Second
+		h.c.strandedDefaultDelay, h.c.ipv6GainStability = 3*time.Second, 3*time.Second
+		h.c.strandedPreflightRetrySchedule = []time.Duration{1500 * time.Millisecond, 8 * time.Second}
+		h.c.hostHasIPv4Default = func() bool { return true }
+		var available atomic.Bool
+		h.c.networkIPv6 = available.Load
+		var attempts atomic.Int32
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			attempts.Add(1)
+			return nil, errors.New("fixture guard route conflict")
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		start := time.Now()
+		checkAt := func(elapsed time.Duration, want int32) {
+			t.Helper()
+			time.Sleep(time.Until(start.Add(elapsed)))
+			synctest.Wait()
+			if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || h.engine(0).closed.Load() || st.State != StateOn || st.Guarded {
+				t.Fatalf("at %s: attempts = %d, want %d, engines = %d, status = %+v", elapsed, attempts.Load(), want, h.engineCount(), st)
+			}
+		}
+		available.Store(true)
+		h.engine(0).resets()
+		synctest.Wait()
+		checkAt(3*time.Second, 1) // IPv6 failure starts the shared backoff.
+		checkAt(4*time.Second, 1)
+		checkAt(5*time.Second, 2) // Stranded recovery consumes the second delay.
+		if !strings.Contains(h.messages(), "Stranded uplink rebuild preflight failed") {
+			t.Fatal("stranded recovery did not use the shared retry")
+		}
+		checkAt(6*time.Second, 2) // The pending IPv6 timer must honor the newer deadline.
+		checkAt(12*time.Second, 2)
+		checkAt(13*time.Second, 3)
+		checkAt(3*time.Minute, 3) // Both rebuild paths honor exhaustion.
+	})
+}
+
+func TestTUNHandoffSharesGuardPreflightInBothOrders(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		uplink       string
+		changeAt     time.Duration
+		ipv6Debounce time.Duration
+		firstGuardAt time.Duration
+	}{
+		{
+			name:         "stranded check first",
+			changeAt:     3 * time.Second,
+			ipv6Debounce: time.Second + 250*time.Millisecond,
+			firstGuardAt: 4 * time.Second,
+		},
+		{
+			name:         "IPv6 timer first",
+			uplink:       "en0",
+			changeAt:     time.Second,
+			ipv6Debounce: 250 * time.Millisecond,
+			firstGuardAt: time.Second + 250*time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				injectWake(h.c)
+				h.c.wakeEvery, h.c.strandedDefaultDelay = time.Second, 3*time.Second
+				h.c.ipv6Every, h.c.ipv6GainStability = time.Minute, tc.ipv6Debounce
+				h.c.hostHasIPv4Default = func() bool { return true }
+				h.next = func(e *fakeEngine) { e.uplink = tc.uplink }
+				var available atomic.Bool
+				h.c.networkIPv6 = available.Load
+				var attempts atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					attempts.Add(1)
+					return nil, errors.New("fixture guard route conflict")
+				}
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				original := h.engine(0)
+				start := time.Now()
+				checkAt := func(elapsed time.Duration, want int32) {
+					t.Helper()
+					time.Sleep(time.Until(start.Add(elapsed)))
+					synctest.Wait()
+					if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || original.closed.Load() || st.State != StateOn || st.Guarded {
+						t.Fatalf("at %s: preflight attempts = %d, want %d, engines = %d, status = %+v", elapsed, attempts.Load(), want, h.engineCount(), st)
+					}
+				}
+				checkAt(tc.changeAt, 0)
+				original.mu.Lock()
+				original.uplink = ""
+				original.mu.Unlock()
+				available.Store(true)
+				original.resets()
+				synctest.Wait()
+				checkAt(tc.firstGuardAt, 1)
+				checkAt(tc.changeAt+tc.ipv6Debounce, 1)
+				retryAt := tc.firstGuardAt
+				for i, delay := range []time.Duration{5 * time.Second, 10 * time.Second, 15 * time.Second} {
+					retryAt += delay
+					checkAt(retryAt-time.Millisecond, int32(i+1))
+					checkAt(retryAt, int32(i+2))
+				}
+				checkAt(3*time.Minute, 4)
+			})
+		})
+	}
+}
+
+func TestIPv4StrandingRearmsExhaustedIPv6Preflight(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		uplink string
+	}{
+		{"healthy uplink disappears", "en0"},
+		{"host default route returns", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				injectWake(h.c)
+				h.c.wakeEvery, h.c.strandedDefaultDelay = time.Second, 3*time.Second
+				h.c.ipv6Every = time.Minute
+				h.next = func(e *fakeEngine) { e.uplink = tc.uplink }
+				var hostRoute, ipv6Available, guardAvailable atomic.Bool
+				hostRoute.Store(tc.uplink != "")
+				var hostChecks, attempts atomic.Int32
+				h.c.hostHasIPv4Default = func() bool {
+					hostChecks.Add(1)
+					return hostRoute.Load()
+				}
+				h.c.networkIPv6 = ipv6Available.Load
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					attempts.Add(1)
+					if !guardAvailable.Load() {
+						return nil, errors.New("fixture guard route conflict")
+					}
+					return testGuard(func() error { return nil }), nil
+				}
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				original := h.engine(0)
+				advance := func(delay time.Duration) {
+					time.Sleep(delay)
+					synctest.Wait()
+				}
+				checkOriginal := func(want int32) {
+					t.Helper()
+					if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || original.closed.Load() || st.State != StateOn || st.Guarded {
+						t.Fatalf("preflight attempts = %d, want %d, engines = %d, status = %+v", attempts.Load(), want, h.engineCount(), st)
+					}
+				}
+				advance(h.c.wakeEvery)
+				ipv6Available.Store(true)
+				original.resets()
+				synctest.Wait()
+				checkOriginal(1)
+				for _, delay := range h.c.strandedPreflightRetrySchedule {
+					advance(delay)
+				}
+				const exhausted = 4
+				checkOriginal(exhausted)
+				guardAvailable.Store(true)
+				advance(2 * time.Minute)
+				checkOriginal(exhausted)
+				if tc.uplink != "" && hostChecks.Load() != 0 {
+					t.Fatalf("healthy uplink triggered %d host route checks", hostChecks.Load())
+				}
+
+				original.mu.Lock()
+				original.uplink = ""
+				original.mu.Unlock()
+				hostRoute.Store(true)
+				advance(h.c.wakeEvery + h.c.strandedDefaultDelay - time.Millisecond)
+				checkOriginal(exhausted)
+				advance(time.Millisecond)
+				if st := h.c.Status(); attempts.Load() != exhausted+1 || h.engineCount() != 2 || !original.closed.Load() ||
+					st.State != StateOn || st.Guarded || !strings.Contains(h.messages(), "Rebuilding session to recover the missing uplink") {
+					t.Fatalf("after IPv4 stranding: preflight attempts = %d, engines = %d, status = %+v", attempts.Load(), h.engineCount(), st)
+				}
+				advance(2 * time.Minute)
+				if attempts.Load() != exhausted+1 || h.engineCount() != 2 {
+					t.Fatalf("IPv4 outage rebuilt again: preflight attempts = %d, engines = %d", attempts.Load(), h.engineCount())
+				}
+			})
+		})
+	}
+}
+
+func TestIPv4UplinkRecoveryRearmsIPv6AfterStrandedPreflightExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		waitForWatcher bool
+	}{
+		{"wake watcher observes recovery", true},
+		{"network callback before next wake tick", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				injectWake(h.c)
+				h.c.wakeEvery, h.c.strandedDefaultDelay = time.Second, 3*time.Second
+				h.c.ipv6Every = time.Hour
+				h.c.hostHasIPv4Default = func() bool { return true }
+				var available, guardAvailable atomic.Bool
+				h.c.networkIPv6 = available.Load
+				var attempts atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					attempts.Add(1)
+					if !guardAvailable.Load() {
+						return nil, errors.New("fixture guard route conflict")
+					}
+					return testGuard(func() error { return nil }), nil
+				}
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				original := h.engine(0)
+				advance := func(delay time.Duration) {
+					time.Sleep(delay)
+					synctest.Wait()
+				}
+				checkOriginal := func(want int32) {
+					t.Helper()
+					if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || original.closed.Load() || st.State != StateOn || st.Guarded {
+						t.Fatalf("preflight attempts = %d, want %d, engines = %d, status = %+v", attempts.Load(), want, h.engineCount(), st)
+					}
+				}
+				advance(h.c.wakeEvery + h.c.strandedDefaultDelay)
+				checkOriginal(1)
+				for i, delay := range h.c.strandedPreflightRetrySchedule {
+					advance(delay)
+					checkOriginal(int32(i + 2))
+				}
+				// A new IPv6 target shares exhaustion while the uplink is missing.
+				guardAvailable.Store(true)
+				available.Store(true)
+				original.resets()
+				synctest.Wait()
+				checkOriginal(4)
+				available.Store(false)
+				original.resets()
+				synctest.Wait()
+				original.mu.Lock()
+				original.uplink = "en0"
+				original.mu.Unlock()
+				if tc.waitForWatcher {
+					advance(h.c.wakeEvery)
+					checkOriginal(4)
+					h.c.mu.Lock()
+					reset := h.c.strandedPreflightRetries == 0 && h.c.strandedPreflightRetryAt.IsZero() && !h.c.ipv6PreflightExhausted &&
+						!h.c.strandedPreflightFailed && !h.c.strandedPreflightFailedHint.Load()
+					h.c.mu.Unlock()
+					if !reset {
+						t.Fatal("healthy wake tick did not clear the IPv4 preflight budget")
+					}
+				}
+				available.Store(true)
+				original.resets()
+				synctest.Wait()
+				if st := h.c.Status(); attempts.Load() != 5 || h.engineCount() != 2 || !original.closed.Load() || !engineHasIPv6(h.engine(1)) ||
+					st.State != StateOn || st.Guarded {
+					t.Fatalf("after uplink recovery: preflight attempts = %d, engines = %d, status = %+v", attempts.Load(), h.engineCount(), st)
+				}
+			})
+		})
+	}
+}
+
+func TestFailedIPv6TargetStaysCappedAfterUplinkRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		injectWake(h.c)
+		h.c.wakeEvery, h.c.strandedDefaultDelay = time.Second, 3*time.Second
+		// The first deadline falls between wake ticks, so IPv6 takes the retry.
+		h.c.strandedPreflightRetrySchedule = []time.Duration{5*time.Second + 250*time.Millisecond, 10 * time.Second, 15 * time.Second}
+		h.c.hostHasIPv4Default = func() bool { return true }
+		var available, guardAvailable atomic.Bool
+		h.c.networkIPv6 = available.Load
+		var attempts atomic.Int32
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			attempts.Add(1)
+			if !guardAvailable.Load() {
+				return nil, errors.New("fixture guard route conflict")
+			}
+			return testGuard(func() error { return nil }), nil
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		original := h.engine(0)
+		advance := func(delay time.Duration) {
+			time.Sleep(delay)
+			synctest.Wait()
+		}
+		checkOriginal := func(want int32) {
+			t.Helper()
+			if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || original.closed.Load() || st.State != StateOn || st.Guarded {
+				t.Fatalf("preflight attempts = %d, want %d, engines = %d, status = %+v", attempts.Load(), want, h.engineCount(), st)
+			}
+		}
+		advance(h.c.wakeEvery + h.c.strandedDefaultDelay)
+		checkOriginal(1)
+		available.Store(true)
+		original.resets()
+		synctest.Wait()
+		for i, delay := range h.c.strandedPreflightRetrySchedule {
+			advance(delay)
+			checkOriginal(int32(i + 2))
+		}
+		h.c.mu.Lock()
+		exhaustedIPv6 := h.c.strandedPreflightFailed && h.c.ipv6PreflightFailed && h.c.ipv6PreflightTarget && h.c.ipv6PreflightExhausted
+		h.c.mu.Unlock()
+		if !exhaustedIPv6 {
+			t.Fatal("IPv6 did not exhaust the shared budget")
+		}
+		guardAvailable.Store(true)
+		original.mu.Lock()
+		original.uplink = "en0"
+		original.mu.Unlock()
+		original.resets()
+		synctest.Wait()
+		checkOriginal(4)
+		advance(2 * time.Minute)
+		checkOriginal(4)
+
+		available.Store(false)
+		original.resets()
+		synctest.Wait()
+		checkOriginal(4)
+		available.Store(true)
+		original.resets()
+		synctest.Wait()
+		if st := h.c.Status(); attempts.Load() != 5 || h.engineCount() != 2 || !original.closed.Load() || !engineHasIPv6(h.engine(1)) ||
+			st.State != StateOn || st.Guarded {
+			t.Fatalf("after distinct IPv6 gain: preflight attempts = %d, engines = %d, status = %+v", attempts.Load(), h.engineCount(), st)
+		}
+	})
+}
+
+func TestIPv6TargetReversalPreservesStrandedPreflightBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		injectWake(h.c)
+		h.c.wakeEvery, h.c.strandedDefaultDelay = time.Second, 3*time.Second
+		// The first deadline falls between wake ticks, so IPv6 takes the retry.
+		h.c.strandedPreflightRetrySchedule = []time.Duration{5*time.Second + 250*time.Millisecond, 10 * time.Second, 15 * time.Second}
+		h.c.hostHasIPv4Default = func() bool { return true }
+		var available, guardAvailable atomic.Bool
+		h.c.networkIPv6 = available.Load
+		var attempts atomic.Int32
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			attempts.Add(1)
+			if !guardAvailable.Load() {
+				return nil, errors.New("fixture guard route conflict")
+			}
+			return testGuard(func() error { return nil }), nil
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		original := h.engine(0)
+		advance := func(delay time.Duration) {
+			time.Sleep(delay)
+			synctest.Wait()
+		}
+		checkOriginal := func(want int32) {
+			t.Helper()
+			if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || original.closed.Load() || st.State != StateOn || st.Guarded {
+				t.Fatalf("preflight attempts = %d, want %d, engines = %d, status = %+v", attempts.Load(), want, h.engineCount(), st)
+			}
+		}
+		advance(h.c.wakeEvery + h.c.strandedDefaultDelay)
+		checkOriginal(1)
+		available.Store(true)
+		original.resets()
+		synctest.Wait()
+		for i, delay := range h.c.strandedPreflightRetrySchedule {
+			advance(delay)
+			checkOriginal(int32(i + 2))
+		}
+		h.c.mu.Lock()
+		sharedBudgetExhausted := h.c.strandedPreflightFailed && h.c.ipv6PreflightFailed && h.c.preflightRetriesExhausted()
+		h.c.mu.Unlock()
+		if !sharedBudgetExhausted {
+			t.Fatal("stranded and IPv6 preflights did not exhaust the shared budget")
+		}
+
+		available.Store(false)
+		original.resets()
+		synctest.Wait()
+		checkOriginal(4)
+		available.Store(true)
+		original.resets()
+		advance(2 * time.Minute)
+		checkOriginal(4)
+
+		guardAvailable.Store(true)
+		original.mu.Lock()
+		original.uplink = "en0"
+		original.mu.Unlock()
+		original.resets()
+		synctest.Wait()
+		if st := h.c.Status(); attempts.Load() != 5 || h.engineCount() != 2 || !original.closed.Load() || !engineHasIPv6(h.engine(1)) ||
+			st.State != StateOn || st.Guarded {
+			t.Fatalf("after uplink recovery: preflight attempts = %d, engines = %d, status = %+v", attempts.Load(), h.engineCount(), st)
+		}
+	})
+}
+
+func TestIPv6FirstStrandingRetainsPreflightBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		hostRouteDuringPreflight bool
+	}{
+		{"host route present throughout", true},
+		{"host route returns before IPv6 reversal", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness()
+				injectWake(h.c)
+				defaults := New(nil)
+				h.c.ipv6GainStability, h.c.ipv6LossConfirm = defaults.ipv6GainStability, defaults.ipv6LossConfirm
+				var hostRoute, available, guardAvailable atomic.Bool
+				hostRoute.Store(tc.hostRouteDuringPreflight)
+				h.c.hostHasIPv4Default = hostRoute.Load
+				h.c.networkIPv6 = available.Load
+				var attempts atomic.Int32
+				h.c.startTUNGuard = func() (io.Closer, error) {
+					attempts.Add(1)
+					if !guardAvailable.Load() {
+						return nil, errors.New("fixture guard route conflict")
+					}
+					return testGuard(func() error { return nil }), nil
+				}
+				o := opts()
+				o.TUN = true
+				if err := h.c.Start(o); err != nil {
+					t.Fatal(err)
+				}
+				defer h.c.Stop()
+				synctest.Wait()
+				original := h.engine(0)
+				advance := func(delay time.Duration) {
+					time.Sleep(delay)
+					synctest.Wait()
+				}
+				checkOriginal := func(want int32) {
+					t.Helper()
+					if st := h.c.Status(); attempts.Load() != want || h.engineCount() != 1 || original.closed.Load() || st.State != StateOn || st.Guarded {
+						t.Fatalf("preflight attempts = %d, want %d, engines = %d, status = %+v", attempts.Load(), want, h.engineCount(), st)
+					}
+				}
+				// IPv6's timer expires at 3.25s, before the stranded check at 6s.
+				advance(250 * time.Millisecond)
+				available.Store(true)
+				original.resets()
+				synctest.Wait()
+				advance(h.c.ipv6GainStability)
+				checkOriginal(1)
+				for i, delay := range h.c.strandedPreflightRetrySchedule {
+					advance(delay)
+					checkOriginal(int32(i + 2))
+				}
+				if strings.Contains(h.messages(), "Stranded uplink rebuild preflight failed") {
+					t.Fatal("stranded recovery attempted preflight before IPv6 exhausted the budget")
+				}
+				h.c.mu.Lock()
+				strandedFailure, strandedHint := h.c.strandedPreflightFailed, h.c.strandedPreflightFailedHint.Load()
+				h.c.mu.Unlock()
+				if strandedFailure != tc.hostRouteDuringPreflight || strandedHint != strandedFailure {
+					t.Fatalf("stranded preflight failure = %t, hint = %t, want both %t", strandedFailure, strandedHint, tc.hostRouteDuringPreflight)
+				}
+
+				hostRoute.Store(true)
+				available.Store(false)
+				original.resets()
+				synctest.Wait()
+				available.Store(true)
+				original.resets()
+				advance(2 * time.Minute)
+				checkOriginal(4)
+
+				guardAvailable.Store(true)
+				original.mu.Lock()
+				original.uplink = "en0"
+				original.mu.Unlock()
+				original.resets()
+				synctest.Wait()
+				checkOriginal(4)
+				advance(h.c.ipv6GainStability)
+				if st := h.c.Status(); attempts.Load() != 5 || h.engineCount() != 2 || !original.closed.Load() || !engineHasIPv6(h.engine(1)) ||
+					st.State != StateOn || st.Guarded {
+					t.Fatalf("after uplink recovery: preflight attempts = %d, engines = %d, status = %+v", attempts.Load(), h.engineCount(), st)
+				}
+			})
+		})
+	}
+}
+
+func TestOfflineIPv6ReversalRearmsStrandedPreflight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness()
+		injectWake(h.c)
+		h.c.ipv6GainStability = New(nil).ipv6GainStability
+		var hostRoute, available, guardAvailable atomic.Bool
+		hostRoute.Store(true)
+		h.c.hostHasIPv4Default = hostRoute.Load
+		h.c.networkIPv6 = available.Load
+		var attempts atomic.Int32
+		h.c.startTUNGuard = func() (io.Closer, error) {
+			attempts.Add(1)
+			if !guardAvailable.Load() {
+				return nil, errors.New("fixture guard route conflict")
+			}
+			return testGuard(func() error { return nil }), nil
+		}
+		o := opts()
+		o.TUN = true
+		if err := h.c.Start(o); err != nil {
+			t.Fatal(err)
+		}
+		defer h.c.Stop()
+		synctest.Wait()
+		original := h.engine(0)
+		advance := func(delay time.Duration) {
+			time.Sleep(delay)
+			synctest.Wait()
+		}
+		// Put IPv6 preflights between wake ticks while the uplink stays empty.
+		advance(250 * time.Millisecond)
+		available.Store(true)
+		original.resets()
+		synctest.Wait()
+		advance(h.c.ipv6GainStability)
+		for _, delay := range h.c.strandedPreflightRetrySchedule {
+			advance(delay)
+		}
+		h.c.mu.Lock()
+		exhausted := h.c.strandedPreflightFailed && h.c.ipv6PreflightFailed && h.c.preflightRetriesExhausted()
+		h.c.mu.Unlock()
+		if attempts.Load() != 4 || h.engineCount() != 1 || original.closed.Load() || !exhausted {
+			t.Fatalf("IPv6 did not exhaust the stranded preflight budget: attempts = %d, engines = %d", attempts.Load(), h.engineCount())
+		}
+
+		// Only the network callback sees the host offline between wake ticks.
+		hostRoute.Store(false)
+		available.Store(false)
+		original.resets()
+		synctest.Wait()
+		hostRoute.Store(true)
+		guardAvailable.Store(true)
+		advance(h.c.wakeEvery)
+		if st := h.c.Status(); attempts.Load() != 5 || h.engineCount() != 2 || !original.closed.Load() || engineHasIPv6(h.engine(1)) ||
+			st.State != StateOn || st.Guarded {
+			t.Fatalf("after short offline handoff: attempts = %d, engines = %d, status = %+v", attempts.Load(), h.engineCount(), st)
 		}
 	})
 }

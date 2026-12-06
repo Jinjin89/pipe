@@ -63,21 +63,7 @@ func BuildClient(options ClientOptions) (engine.Options, error) {
 	var inbound engine.Object
 	var extra []engine.Object
 	if options.TUN {
-		stack := "mixed"
-		if options.Mobile || runtime.GOOS == "android" {
-			stack = "gvisor"
-		}
-		address := []string{"172.19.0.1/30"}
-		if options.TUNIPv6 {
-			address = append(address, "fdfe:dcba:9876::1/126")
-		}
-		inbound = engine.Object{
-			"type": "tun", "tag": "tun-in", "address": address,
-			"auto_route": true, "strict_route": true, "stack": stack, "dns_mode": "hijack",
-		}
-		if options.Mobile {
-			inbound["mtu"] = 9000
-		}
+		inbound = tunInboundForOS(options, runtime.GOOS)
 	}
 	if !options.TUN || (options.TUNListen && !options.Mobile) {
 		if options.Listen == "" {
@@ -153,6 +139,32 @@ func BuildClient(options ClientOptions) (engine.Options, error) {
 		result.RuleSets = append(result.RuleSets, "geosite-geolocation-!cn", "geoip-cn")
 	}
 	return result, nil
+}
+
+func tunInboundForOS(options ClientOptions, goos string) engine.Object {
+	stack := "mixed"
+	if options.Mobile || goos == "android" {
+		stack = "gvisor"
+	}
+	address := []string{"172.19.0.1/30"}
+	if options.TUNIPv6 {
+		address = append(address, "fdfe:dcba:9876::1/126")
+	}
+	inbound := engine.Object{
+		"type": "tun", "tag": "tun-in", "address": address,
+		"auto_route": true, "strict_route": true, "stack": stack, "dns_mode": "hijack",
+	}
+	// Leave desktop MTU unset. On macOS mixed TUN, an MTU <= 9000 enables
+	// unsafe sing-tun batch I/O. A small MTU can also fragment IPv6 UDP,
+	// which the pinned mixed stack drops.
+	if options.Mobile {
+		inbound["mtu"] = 9000
+	}
+	if options.Profile != nil {
+		// Each fake-IP destination needs its own UDP session for translation and routing.
+		inbound["udp_mapping"] = "address_and_port_dependent"
+	}
+	return inbound
 }
 
 func needsProxy(rules []Rule) bool {
@@ -307,6 +319,33 @@ func privateDomains() engine.Object {
 	}}
 }
 
+// smartProxyGoogleDomains matches global Google namespaces and exact aliases
+// in the legacy CN overlay. The connectivity check keeps its captive-portal path.
+func smartProxyGoogleDomains() engine.Object {
+	return engine.Object{
+		"type": "logical", "mode": "and",
+		"rules": []engine.Object{
+			{
+				"domain": []string{
+					"redirector.c.youtubeeducation.com", "app-analytics-services.com", "clickserve.cc-dt.com",
+					"apps5.oingo.com", "www.destinationurl.com", "www.pxcc.com",
+					"redirector.xn--ngstr-lra8j.com", "redirector.bdn.dev",
+				},
+				"domain_suffix": []string{
+					"google.com", "gstatic.com", "googleapis.com", "googlevideo.com",
+					"gvt1.com", "gvt2.com", "pki.goog", "floonet.goog",
+					"recaptcha.net", "ampproject.org", "crashlytics.com", "app-measurement.com",
+					"google-analytics.com", "googleanalytics.com", "googletagmanager.com", "googleoptimize.com",
+					"googlesyndication.com", "googletagservices.com", "googleadservices.com", "googleads.com",
+					"googletraveladservices.com", "googleflights.net",
+					"doubleclick.net", "2mdn.net", "admob.com", "dartsearch.net", "urchin.com",
+				},
+			},
+			{"domain_suffix": "connectivitycheck.gstatic.com", "invert": true},
+		},
+	}
+}
+
 func clientRoute(options ClientOptions) engine.Object {
 	return clientRouteForOS(options, runtime.GOOS)
 }
@@ -337,11 +376,16 @@ func clientRouteForOS(options ClientOptions, goos string) engine.Object {
 		rules = append(rules, engine.Object{r.Field: r.Match, "outbound": r.Action})
 	}
 	if options.Mode == Smart {
+		google := smartProxyGoogleDomains()
+		google["outbound"] = "proxy"
 		rules = append(rules,
+			google,
 			engine.Object{"rule_set": "geosite-cn", "outbound": "direct"},
 			engine.Object{"rule_set": "geosite-geolocation-!cn", "outbound": "proxy"},
 			engine.Object{"type": "logical", "mode": "and", "outbound": "direct", "rules": []engine.Object{
-				{"ip_cidr": []string{"0.0.0.0/0", "::/0"}}, {"rule_set": "geoip-cn"},
+				// ip_version describes the destination after fake-IP recovery.
+				{"type": "logical", "mode": "or", "rules": []engine.Object{{"ip_version": 4}, {"ip_version": 6}}},
+				{"rule_set": "geoip-cn"},
 			}},
 		)
 	}
@@ -441,6 +485,11 @@ func clientDNS(options ClientOptions, relay engine.Relay) engine.Object {
 	if undecidedCIDR {
 		rules = append(rules, engine.Object{"server": "proxy-doh"})
 	} else if options.Mode == Smart {
+		if options.Profile != nil {
+			google := smartProxyGoogleDomains()
+			google["server"] = "proxy-doh"
+			rules = append(rules, google)
+		}
 		rules = append(rules, engine.Object{"rule_set": "geosite-cn", "server": domesticDoH})
 	}
 	dns := engine.Object{"servers": servers, "rules": rules, "final": final, "reverse_mapping": true}

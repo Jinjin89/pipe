@@ -163,15 +163,19 @@ func TestSmartRouteKeepsProxyDestinationsUnresolved(t *testing.T) {
 			t.Fatal("client routing may not resolve a proxy destination before transit")
 		}
 	}
+	google := smartProxyGoogleDomains()
+	google["outbound"] = "proxy"
 	want := []engine.Object{
+		google,
 		{"rule_set": "geosite-cn", "outbound": "direct"},
 		{"rule_set": "geosite-geolocation-!cn", "outbound": "proxy"},
 		{"type": "logical", "mode": "and", "outbound": "direct", "rules": []engine.Object{
-			{"ip_cidr": []string{"0.0.0.0/0", "::/0"}}, {"rule_set": "geoip-cn"},
+			{"type": "logical", "mode": "or", "rules": []engine.Object{{"ip_version": 4}, {"ip_version": 6}}},
+			{"rule_set": "geoip-cn"},
 		}},
 	}
 	if route["final"] != "proxy" || len(rules) < len(want) || !reflect.DeepEqual(rules[len(rules)-len(want):], want) {
-		t.Fatal("expected CN and non-CN site rules, IP-only GeoIP, and proxy fallback")
+		t.Fatal("expected Google override, CN and non-CN site rules, IP-only GeoIP, and proxy fallback")
 	}
 }
 
@@ -529,6 +533,46 @@ func TestLANRulesPrecedeUserRules(t *testing.T) {
 	}
 }
 
+func TestTUNInboundForOS(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		goos   string
+		mobile bool
+		mtu    any
+		stack  string
+	}{
+		{"Darwin desktop", "darwin", false, nil, "mixed"},
+		{"Darwin mobile", "darwin", true, 9000, "gvisor"},
+		{"Android mobile", "android", true, 9000, "gvisor"},
+		{"Android without mobile options", "android", false, nil, "gvisor"},
+		{"Linux desktop", "linux", false, nil, "mixed"},
+		{"Windows desktop", "windows", false, nil, "mixed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			inbound := tunInboundForOS(ClientOptions{Mobile: test.mobile}, test.goos)
+			if got, present := inbound["mtu"]; got != test.mtu || present != (test.mtu != nil) {
+				t.Errorf("mtu = %v (present: %t), want %v", got, present, test.mtu)
+			}
+			if got := inbound["stack"]; got != test.stack {
+				t.Errorf("stack = %v, want %q", got, test.stack)
+			}
+		})
+	}
+}
+
+func TestTUNInboundUDPMapping(t *testing.T) {
+	options := ClientOptions{Preferences: Preferences{Mode: Direct, TUN: true}}
+	inbound := tunInboundForOS(options, "darwin")
+	if got, present := inbound["udp_mapping"]; present {
+		t.Errorf("direct-only udp_mapping = %v, want omitted", got)
+	}
+	options.Profile = &link.Profile{Host: "origin.example"}
+	inbound = tunInboundForOS(options, "darwin")
+	if got := inbound["udp_mapping"]; got != "address_and_port_dependent" {
+		t.Errorf("profiled udp_mapping = %v, want address_and_port_dependent", got)
+	}
+}
+
 func TestTUNListenAddsLoopbackMixedInbound(t *testing.T) {
 	build := func(o ClientOptions) map[string]engine.Object {
 		o.Preferences = Defaults()
@@ -608,10 +652,12 @@ func TestTUNFakeIPDNSRules(t *testing.T) {
 	wantDirectDNS := engine.Object{"domain_suffix": "direct.example", "server": domesticDoH}
 	wantAllFake := fakeIPRule(nil)
 	wantAllHints := fakeIPHintRule(nil)
+	wantGoogle := smartProxyGoogleDomains()
+	wantGoogle["server"] = "proxy-doh"
 	wantCN := engine.Object{"rule_set": "geosite-cn", "server": domesticDoH}
 
 	directFakeIdx, directHintsIdx, directDNSIdx := -1, -1, -1
-	allFakeIdx, allHintsIdx, cnIdx := -1, -1, -1
+	allFakeIdx, allHintsIdx, googleIdx, cnIdx := -1, -1, -1, -1
 	for i, r := range rules {
 		switch {
 		case reflect.DeepEqual(r, wantDirectFake):
@@ -624,6 +670,8 @@ func TestTUNFakeIPDNSRules(t *testing.T) {
 			allFakeIdx = i
 		case reflect.DeepEqual(r, wantAllHints):
 			allHintsIdx = i
+		case reflect.DeepEqual(r, wantGoogle):
+			googleIdx = i
 		case reflect.DeepEqual(r, wantCN):
 			cnIdx = i
 		}
@@ -631,8 +679,8 @@ func TestTUNFakeIPDNSRules(t *testing.T) {
 	if directFakeIdx < 0 || directHintsIdx != directFakeIdx+1 || directDNSIdx <= directHintsIdx {
 		t.Fatalf("direct user rules must fake A/AAAA, empty HTTPS/SVCB, then use domestic DoH (fake=%d, hints=%d, doh=%d)", directFakeIdx, directHintsIdx, directDNSIdx)
 	}
-	if allFakeIdx < 0 || allHintsIdx != allFakeIdx+1 || cnIdx <= allHintsIdx {
-		t.Fatalf("catch-all fake-IP rules must precede geosite-cn (fake=%d, hints=%d, cn=%d)", allFakeIdx, allHintsIdx, cnIdx)
+	if allFakeIdx < 0 || allHintsIdx != allFakeIdx+1 || googleIdx != allHintsIdx+1 || cnIdx != googleIdx+1 {
+		t.Fatalf("expected fake-IP, hints, Google, then geosite-cn (fake=%d, hints=%d, google=%d, cn=%d)", allFakeIdx, allHintsIdx, googleIdx, cnIdx)
 	}
 }
 

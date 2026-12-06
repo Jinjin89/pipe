@@ -14,12 +14,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pipe/internal/clientctl"
 	"pipe/internal/config"
 	"pipe/internal/link"
 	"pipe/internal/logring"
+	"pipe/internal/sysdns"
 	"pipe/internal/version"
 )
 
@@ -59,6 +61,7 @@ type fakeSystemDNS struct {
 	calls     []string
 	onSet     func() error
 	onRestore func()
+	onRepair  func()
 }
 
 func (d *fakeSystemDNS) call(name string) error {
@@ -80,7 +83,12 @@ func (d *fakeSystemDNS) Restore() error {
 	}
 	return d.call("restore")
 }
-func (d *fakeSystemDNS) Repair() error { return d.call("repair") }
+func (d *fakeSystemDNS) Repair() error {
+	if d.onRepair != nil {
+		d.onRepair()
+	}
+	return d.call("repair")
+}
 func (d *fakeSystemDNS) Servers() []netip.AddrPort {
 	return []netip.AddrPort{netip.MustParseAddrPort("192.168.1.1:53")}
 }
@@ -609,6 +617,7 @@ func TestHelperSystemDNSLifecycle(t *testing.T) {
 	ses := &fakeSession{}
 	opts := ServeOptions{Session: ses, DNS: dns, FirstHold: time.Hour, LastHold: time.Hour}
 	prepareSystemDNS(&opts)
+	repairSystemDNS(opts.DNS)
 	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair"}) {
 		t.Fatalf("startup DNS repair: %v", got)
 	}
@@ -628,13 +637,13 @@ func TestHelperSystemDNSLifecycle(t *testing.T) {
 		}
 	}
 	start()
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "set"}) {
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "repair", "set"}) {
 		t.Fatalf("DNS was not set after TUN start: %v", got)
 	}
 	if _, errText := s.dispatch(context.Background(), Request{Method: "stop"}); errText != "" {
 		t.Fatal(errText)
 	}
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "set", "restore"}) {
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "repair", "set", "restore"}) {
 		t.Fatalf("DNS was not restored on stop: %v", got)
 	}
 	start()
@@ -646,12 +655,12 @@ func TestHelperSystemDNSLifecycle(t *testing.T) {
 	}
 	s.lmu.Unlock()
 	s.expire(gen)
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "set", "restore", "set", "restore"}) {
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "repair", "set", "restore", "repair", "set", "restore"}) {
 		t.Fatalf("DNS was not restored at lease expiry: %v", got)
 	}
 	start()
 	s.shutdown()
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "set", "restore", "set", "restore", "set", "restore"}) {
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "repair", "set", "restore", "repair", "set", "restore", "repair", "set", "restore"}) {
 		t.Fatalf("DNS was not restored on helper shutdown: %v", got)
 	}
 }
@@ -662,8 +671,8 @@ func TestHelperSetsDNSBeforeStartupProbes(t *testing.T) {
 		setErr error
 		calls  []string
 	}{
-		{"success", nil, []string{"set", "probe", "restore"}},
-		{"failed set", errors.New("set failed"), []string{"set", "restore"}},
+		{"success", nil, []string{"repair", "set", "probe", "restore"}},
+		{"failed set", errors.New("set failed"), []string{"repair", "set", "repair"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ses := &fakeSession{}
@@ -721,7 +730,7 @@ func TestHelperApplyWithoutTUNRestoresDNS(t *testing.T) {
 	dns := &fakeSystemDNS{}
 	s := &server{opts: ServeOptions{DNS: dns}}
 	s.dnsTUN.Store(true)
-	if err := s.restoreDNS(); err != nil {
+	if err := s.cleanupDNSContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"restore"}) || s.dnsTUN.Load() {
@@ -747,7 +756,7 @@ func TestHelperSetModeLossRestoresDNS(t *testing.T) {
 	if _, errText := s.dispatch(context.Background(), Request{Method: "setMode", Params: mode}); errText != "" {
 		t.Fatal(errText)
 	}
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"set", "restore"}) {
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "set", "restore"}) {
 		t.Fatalf("DNS after failed mode rebuild: %v", got)
 	}
 }
@@ -774,6 +783,7 @@ func TestUnexpectedSessionStopHookRestoresDNS(t *testing.T) {
 	ses := &fakeSession{}
 	opts := ServeOptions{Session: ses, DNS: dns, FirstHold: time.Hour, LastHold: time.Hour}
 	prepareSystemDNS(&opts)
+	repairSystemDNS(opts.DNS)
 	s := &server{opts: opts}
 	s.setSessionStopHook()
 	if err := s.applyDNSForEpoch(s.currentDNSEpoch()); err != nil {
@@ -785,7 +795,7 @@ func TestUnexpectedSessionStopHookRestoresDNS(t *testing.T) {
 	s.lmu.Unlock()
 	ses.endUnexpectedly()
 	waitFor(t, "DNS restore after unexpected stop", func() bool {
-		return reflect.DeepEqual(dns.recorded(), []string{"repair", "set", "restore"})
+		return reflect.DeepEqual(dns.recorded(), []string{"repair", "repair", "set", "restore"})
 	})
 	s.lmu.Lock()
 	active := s.active
@@ -795,7 +805,7 @@ func TestUnexpectedSessionStopHookRestoresDNS(t *testing.T) {
 	}
 	s.expire(gen)
 	time.Sleep(20 * time.Millisecond)
-	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "set", "restore"}) {
+	if got := dns.recorded(); !reflect.DeepEqual(got, []string{"repair", "repair", "set", "restore"}) {
 		t.Fatalf("unexpected stop was not disarmed: %v", got)
 	}
 }
@@ -806,6 +816,7 @@ func TestLateSessionStopHookKeepsANewSession(t *testing.T) {
 	ses := &fakeSession{}
 	opts := ServeOptions{Session: ses, DNS: dns, FirstHold: time.Hour, LastHold: time.Hour}
 	prepareSystemDNS(&opts)
+	repairSystemDNS(opts.DNS)
 	s := &server{opts: opts}
 	if err := s.applyDNSForEpoch(s.currentDNSEpoch()); err != nil {
 		t.Fatal(err)
@@ -818,7 +829,7 @@ func TestLateSessionStopHookKeepsANewSession(t *testing.T) {
 	s.lmu.Lock()
 	active := s.active
 	s.lmu.Unlock()
-	if got := dns.recorded(); !active || !reflect.DeepEqual(got, []string{"repair", "set"}) {
+	if got := dns.recorded(); !active || !reflect.DeepEqual(got, []string{"repair", "repair", "set"}) {
 		t.Fatalf("late stop hook undid a live session: lease=%v dns=%v", active, got)
 	}
 }
@@ -845,7 +856,7 @@ func TestRenderUnit(t *testing.T) {
 	got := RenderUnit("/usr/local/lib/pipe/pipe-helper")
 	for _, want := range []string{
 		"ExecStart=/usr/local/lib/pipe/pipe-helper helper run\n", "Restart=always\n", "RestartSec=2\n",
-		"RuntimeDirectory=pipe-helper\n", "NoNewPrivileges=yes\n", "ProtectHome=yes\n", "PrivateTmp=yes\n",
+		"RuntimeDirectory=pipe-helper\n", "RuntimeDirectoryPreserve=yes\n", "NoNewPrivileges=yes\n", "ProtectHome=yes\n", "PrivateTmp=yes\n",
 		"WantedBy=multi-user.target\n",
 	} {
 		if !strings.Contains(got, want) {
@@ -870,6 +881,9 @@ func fakeEnv(t *testing.T) (env, *[]string, string) {
 		exe:    func() (string, error) { return exe, nil },
 		run: func(name string, args ...string) error {
 			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			if len(args) > 0 && args[0] == "print" {
+				return errors.New("Could not find service " + Label)
+			}
 			return nil
 		},
 		chown: func(*os.File) error { return nil },
@@ -972,24 +986,331 @@ func TestInstallChecksInstalledHelperRelease(t *testing.T) {
 
 func TestInstallDarwinCommands(t *testing.T) {
 	e, cmds, _ := fakeEnv(t)
+	e.sleep = func(time.Duration) { t.Fatal("waited after finding the helper unloaded") }
 	if err := install(e, "darwin", 501); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"ctl bootout system/io.pipe.helper", "ctl bootstrap system " + e.paths.Service}
+	want := []string{"ctl print system/" + Label, "ctl bootout system/" + Label, "ctl print system/" + Label, "ctl bootstrap system " + e.paths.Service}
 	if got := *cmds; !reflect.DeepEqual(got, want) {
 		t.Fatalf("commands %v", *cmds)
 	}
 	if b, _ := os.ReadFile(e.paths.Service); string(b) != RenderPlist(e.paths.Binary) {
 		t.Fatal("plist content")
 	}
-	e.run = func(string, ...string) error { return errors.New("x") }
-	if err := install(e, "darwin", 501); err == nil {
-		t.Fatal("bootstrap failure ignored")
+}
+
+func TestInstallDarwinWaitsForBootout(t *testing.T) {
+	e, cmds, _ := fakeEnv(t)
+	e.bootoutPoll = 100 * time.Millisecond
+	e.sleep = func(delay time.Duration) { *cmds = append(*cmds, "wait "+delay.String()) }
+	run := e.run
+	prints := 0
+	e.run = func(name string, args ...string) error {
+		err := run(name, args...)
+		if args[0] == "print" {
+			prints++
+			if prints <= 3 {
+				return nil
+			}
+		}
+		return err
+	}
+	if err := install(e, "darwin", 501); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"ctl print system/" + Label,
+		"ctl bootout system/" + Label,
+		"ctl print system/" + Label, "wait 100ms",
+		"ctl print system/" + Label, "wait 100ms",
+		"ctl print system/" + Label,
+		"ctl bootstrap system " + e.paths.Service,
+	}
+	if got := *cmds; !reflect.DeepEqual(got, want) {
+		t.Fatalf("bootout and bootstrap commands %v, want %v", got, want)
 	}
 }
 
+func TestInstallDarwinRetriesTransientBootstrap(t *testing.T) {
+	busy := errors.New("launchctl failed with exit status 16")
+	for _, test := range []struct {
+		name     string
+		failures []error
+		wantErr  error
+	}{
+		{"succeeds", []error{
+			errors.New("Bootstrap failed: 5: Input/output error"),
+			errors.New("Bootstrap failed: 37: Operation already in progress"),
+			nil,
+		}, nil},
+		{"exhausts retries", []error{busy, busy, busy}, busy},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e, cmds, _ := fakeEnv(t)
+				e.darwinTimeout = time.Second
+				e.sleep = func(delay time.Duration) {
+					*cmds = append(*cmds, "wait "+delay.String())
+					time.Sleep(delay)
+				}
+				run := e.run
+				failures := test.failures
+				e.run = func(name string, args ...string) error {
+					err := run(name, args...)
+					if args[0] != "bootstrap" {
+						return err
+					}
+					if len(failures) == 0 {
+						t.Fatal("bootstrap ran beyond the deadline")
+					}
+					err, failures = failures[0], failures[1:]
+					return err
+				}
+				err := install(e, "darwin", 501)
+				if !errors.Is(err, test.wantErr) || (test.wantErr != nil && !errors.Is(err, context.DeadlineExceeded)) {
+					t.Fatalf("install returned %v, want %v before the deadline", err, test.wantErr)
+				}
+				bootstrap := "ctl bootstrap system " + e.paths.Service
+				want := []string{
+					"ctl print system/" + Label, "ctl bootout system/" + Label, "ctl print system/" + Label,
+					bootstrap, "wait 200ms", bootstrap, "wait 400ms", bootstrap,
+				}
+				if test.wantErr != nil {
+					want = append(want, "wait 400ms")
+				}
+				if got := *cmds; !reflect.DeepEqual(got, want) {
+					t.Fatalf("bootstrap retry commands %v, want %v", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestInstallDarwinRetriesBootstrapPastThreeSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, _, _ := fakeEnv(t)
+		started := time.Now()
+		var firstBootstrap time.Time
+		var delays []time.Duration
+		e.sleep = func(delay time.Duration) {
+			delays = append(delays, delay)
+			time.Sleep(delay)
+		}
+		e.runCtx = func(ctx context.Context, _ string, args ...string) (string, int, error) {
+			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(started.Add(darwinOpTimeout)) {
+				t.Fatalf("%s used deadline %v, want a shared deadline %v", args[0], deadline, started.Add(darwinOpTimeout))
+			}
+			switch args[0] {
+			case "print":
+				return "", 113, errors.New("exit status 113")
+			case "bootout":
+				time.Sleep(time.Second)
+			case "bootstrap":
+				if firstBootstrap.IsZero() {
+					firstBootstrap = time.Now()
+				}
+				if time.Since(firstBootstrap) < 5*time.Second {
+					return "", 5, errors.New("exit status 5")
+				}
+			}
+			return "", 0, nil
+		}
+		if err := install(e, "darwin", 501); err != nil {
+			t.Fatal(err)
+		}
+		want := []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond,
+			time.Second, time.Second, time.Second, time.Second}
+		if !reflect.DeepEqual(delays, want) {
+			t.Fatalf("bootstrap delays %v, want %v", delays, want)
+		}
+	})
+}
+
+func TestInstallDarwinStartsDeadlineAfterLockAndStaging(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, _, _ := fakeEnv(t)
+		lock, err := acquireFileLock(opLockPath(e.paths.Socket))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Unlock()
+		started := time.Now()
+		var firstCommand, firstBootstrap time.Time
+		e.chown = func(*os.File) error {
+			// Installing the binary, owner record, and plist takes nine seconds.
+			time.Sleep(3 * time.Second)
+			return nil
+		}
+		e.runCtx = func(ctx context.Context, _ string, args ...string) (string, int, error) {
+			if firstCommand.IsZero() {
+				firstCommand = time.Now()
+				if firstCommand.Sub(started) < 16*time.Second {
+					t.Error("launchctl ran before the lock wait and file staging finished")
+				}
+			}
+			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(firstCommand.Add(darwinOpTimeout)) {
+				t.Errorf("%s deadline = %v, want %v", args[0], deadline, firstCommand.Add(darwinOpTimeout))
+			}
+			switch args[0] {
+			case "print":
+				return "", 113, errors.New("exit status 113")
+			case "bootstrap":
+				if firstBootstrap.IsZero() {
+					firstBootstrap = time.Now()
+				}
+				if time.Since(firstBootstrap) < 4*time.Second {
+					return "", 5, errors.New("exit status 5")
+				}
+			}
+			return "", 0, nil
+		}
+
+		installed := make(chan error, 1)
+		go func() { installed <- install(e, "darwin", 501) }()
+		synctest.Wait()
+		time.Sleep(7 * time.Second)
+		lock.Unlock()
+		if err := <-installed; err != nil {
+			t.Fatalf("install after lock contention and staging: %v", err)
+		}
+		if firstBootstrap.IsZero() || time.Since(firstBootstrap) < 4*time.Second {
+			t.Fatal("install did not use the fresh bootstrap retry budget")
+		}
+	})
+}
+
+func TestInstallDarwinRejectsNonTransientBootstrapError(t *testing.T) {
+	e, cmds, _ := fakeEnv(t)
+	e.sleep = func(time.Duration) { t.Fatal("retried a non-transient bootstrap error") }
+	rejected := errors.New("invalid launch daemon plist")
+	run := e.run
+	e.run = func(name string, args ...string) error {
+		err := run(name, args...)
+		if args[0] == "bootstrap" {
+			return rejected
+		}
+		return err
+	}
+	if err := install(e, "darwin", 501); !errors.Is(err, rejected) {
+		t.Fatalf("install returned %v, want %v", err, rejected)
+	}
+	want := []string{"ctl print system/" + Label, "ctl bootout system/" + Label, "ctl print system/" + Label, "ctl bootstrap system " + e.paths.Service}
+	if got := *cmds; !reflect.DeepEqual(got, want) {
+		t.Fatalf("commands %v, want %v", got, want)
+	}
+}
+
+func TestInstallDarwinWaitsForLegacyPID(t *testing.T) {
+	e, cmds, _ := fakeEnv(t)
+	bootedOut := false
+	checks := 0
+	e.runCtx = func(_ context.Context, name string, args ...string) (string, int, error) {
+		*cmds = append(*cmds, name+" "+strings.Join(args, " "))
+		switch args[0] {
+		case "print":
+			if !bootedOut {
+				return "system/service = {\n\tpid = 12345\n}\n", 0, nil
+			}
+			return "", 113, errors.New("exit status 113")
+		case "bootout":
+			bootedOut = true
+		case "bootstrap":
+			if checks != 3 {
+				t.Fatalf("bootstrap ran after %d PID checks, want 3", checks)
+			}
+		}
+		return "", 0, nil
+	}
+	e.processAlive = func(pid int) bool {
+		if pid != 12345 || !bootedOut {
+			t.Fatalf("unexpected PID probe for %d, booted out = %t", pid, bootedOut)
+		}
+		checks++
+		return checks < 3
+	}
+	e.sleep = func(d time.Duration) { *cmds = append(*cmds, "wait "+d.String()) }
+	if err := install(e, "darwin", 501); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"ctl print system/" + Label, "ctl bootout system/" + Label, "ctl print system/" + Label,
+		"wait 100ms", "wait 100ms", "ctl bootstrap system " + e.paths.Service,
+	}
+	if !reflect.DeepEqual(*cmds, want) {
+		t.Fatalf("commands %v, want %v", *cmds, want)
+	}
+}
+
+func TestInstallDarwinPersistsLegacyPIDAcrossRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, _, _ := fakeEnv(t)
+		e.darwinTimeout = 350 * time.Millisecond
+		path := opLockPath(e.paths.Socket)
+		const legacyPID = 12345
+		loaded, retry := true, false
+		bootstraps, retryProbes := 0, 0
+		e.runCtx = func(_ context.Context, _ string, args ...string) (string, int, error) {
+			switch args[0] {
+			case "print":
+				if loaded {
+					return "system/service = {\n\tpid = 12345\n}\n", 0, nil
+				}
+				return "", 113, errors.New("exit status 113")
+			case "bootout":
+				if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+					t.Fatalf("bootout started before the legacy PID was saved: %v", err)
+				}
+				loaded = false
+			case "bootstrap":
+				bootstraps++
+				if !retry || retryProbes != 3 {
+					t.Fatalf("bootstrap ran before the legacy PID exited, retry probes = %d", retryProbes)
+				}
+			}
+			return "", 0, nil
+		}
+		e.processAlive = func(pid int) bool {
+			if pid != legacyPID {
+				t.Fatalf("probed PID %d, want %d", pid, legacyPID)
+			}
+			if !retry {
+				return true
+			}
+			retryProbes++
+			return retryProbes < 3
+		}
+		checkSavedPID := func(want int) {
+			t.Helper()
+			lock, err := acquireFileLock(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Unlock()
+			if pid, err := lock.ReadPID(); err != nil || pid != want {
+				t.Fatalf("saved PID = %d, %v, want %d", pid, err, want)
+			}
+		}
+		if err := install(e, "darwin", 501); !errors.Is(err, context.DeadlineExceeded) || loaded || bootstraps != 0 {
+			t.Fatalf("first install returned %v, loaded = %t, bootstraps = %d", err, loaded, bootstraps)
+		}
+		checkSavedPID(legacyPID)
+		retry = true
+		if err := install(e, "darwin", 501); err != nil || bootstraps != 1 {
+			t.Fatalf("retry returned %v, bootstraps = %d", err, bootstraps)
+		}
+		checkSavedPID(0)
+	})
+}
+
+func useHelperRemoveDNS(t *testing.T, newDNS func() *sysdns.Manager) {
+	t.Helper()
+	previous := newHelperRemoveDNS
+	t.Cleanup(func() { newHelperRemoveDNS = previous })
+	newHelperRemoveDNS = newDNS
+}
+
 func TestRemoveDarwinRestoresAndRemovesArmedDNS(t *testing.T) {
-	e, cmds, dir := fakeEnv(t)
+	e, cmds, _ := fakeEnv(t)
 	for _, path := range []string{e.paths.Binary, e.paths.Owner, e.paths.Service, e.paths.Socket} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
@@ -998,32 +1319,37 @@ func TestRemoveDarwinRestoresAndRemovesArmedDNS(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	armed := filepath.Join(dir, "support", "io.pipe.helper", "dns.armed")
-	if err := os.MkdirAll(filepath.Dir(armed), 0o700); err != nil {
-		t.Fatal(err)
+	armed := seedArmedWiFiDNS(t)
+	network := &networkDNSFixture{services: helperNetworkHeader + "Wi-Fi\n", resolvers: map[string]string{"Wi-Fi": sysdns.TUNDNSAddress}}
+	e.bootoutPoll = 100 * time.Millisecond
+	e.sleep = func(delay time.Duration) { *cmds = append(*cmds, "wait "+delay.String()) }
+	run := e.run
+	prints := 0
+	e.run = func(name string, args ...string) error {
+		err := run(name, args...)
+		if args[0] == "print" {
+			prints++
+			if prints <= 2 {
+				return nil
+			}
+		}
+		return err
 	}
-	if err := os.WriteFile(armed, []byte("saved"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	oldPath, oldRestore := helperDNSArmedPath, restoreHelperDNS
-	helperDNSArmedPath = func() string { return armed }
-	defer func() { helperDNSArmedPath, restoreHelperDNS = oldPath, oldRestore }()
-	called := false
-	restoreHelperDNS = func() error {
-		called = true
+	useHelperRemoveDNS(t, func() *sysdns.Manager {
 		if _, err := os.Stat(armed); err != nil {
 			t.Fatalf("armed snapshot missing before restore: %v", err)
 		}
-		if len(*cmds) == 0 || (*cmds)[0] != "ctl bootout system/"+Label {
-			t.Fatalf("DNS restore ran before bootout: %v", *cmds)
+		want := []string{"ctl print system/" + Label, "ctl bootout system/" + Label, "ctl print system/" + Label, "wait 100ms", "ctl print system/" + Label}
+		if got := *cmds; !reflect.DeepEqual(got, want) {
+			t.Fatalf("DNS restore ran before the helper unloaded: %v", got)
 		}
-		return nil
-	}
+		return sysdns.New(sysdns.Networksetup{RunContext: network.run}, armed)
+	})
 	if err := remove(e, "darwin"); err != nil {
 		t.Fatal(err)
 	}
-	if !called {
-		t.Fatal("DNS restore was not called")
+	if got := network.resolver("Wi-Fi"); got != "8.8.8.8" {
+		t.Fatalf("Wi-Fi resolver = %s, want restored DNS", got)
 	}
 	if _, err := os.Stat(armed); !os.IsNotExist(err) {
 		t.Fatalf("armed snapshot remains: %v", err)
@@ -1033,6 +1359,258 @@ func TestRemoveDarwinRestoresAndRemovesArmedDNS(t *testing.T) {
 			t.Errorf("helper file remains: %s (%v)", path, err)
 		}
 	}
+}
+
+func TestRemoveDarwinRespectsDNSOwnership(t *testing.T) {
+	nativeErr := errors.New("native DNS command failed")
+	for _, test := range []struct {
+		name, wifiDNS string
+		cliOwnsDNS    bool
+		wifiAbsent    bool
+		repairErr     error
+	}{
+		{name: "CLI owns DNS", wifiDNS: sysdns.TUNDNSAddress, cliOwnsDNS: true},
+		{name: "manual DNS", wifiDNS: "9.9.9.9"},
+		{name: "Wi-Fi pending", wifiDNS: sysdns.TUNDNSAddress, wifiAbsent: true},
+		{name: "native failure", wifiDNS: sysdns.TUNDNSAddress, repairErr: nativeErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e, _, _ := fakeEnv(t)
+			if err := install(e, "darwin", 501); err != nil {
+				t.Fatal(err)
+			}
+			armed := seedArmedWiFiDNS(t)
+			original, err := os.ReadFile(armed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			services := helperNetworkHeader + "Wi-Fi\n"
+			if test.wifiAbsent {
+				services = helperNetworkHeader + "Ethernet\n"
+			}
+			network := &networkDNSFixture{services: services, resolvers: map[string]string{"Wi-Fi": test.wifiDNS, "Ethernet": "1.1.1.1"}}
+			commands := 0
+			backend := sysdns.Networksetup{RunContext: func(ctx context.Context, name string, args ...string) (string, error) {
+				commands++
+				if test.repairErr != nil {
+					return "", test.repairErr
+				}
+				return network.run(ctx, name, args...)
+			}}
+			useHelperRemoveDNS(t, func() *sysdns.Manager { return sysdns.New(backend, armed) })
+			if test.cliOwnsDNS {
+				release, err := sysdns.New(backend, armed).TryAcquireOwner()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+			}
+			if err := remove(e, "darwin"); !errors.Is(err, test.repairErr) {
+				t.Fatalf("remove returned %v, want %v", err, test.repairErr)
+			}
+			if got := network.resolver("Wi-Fi"); got != test.wifiDNS || len(network.written()) != 0 {
+				t.Fatalf("uninstall changed Wi-Fi DNS from %s to %s with writes %v", test.wifiDNS, got, network.written())
+			}
+			data, err := os.ReadFile(armed)
+			switch {
+			case test.cliOwnsDNS:
+				if commands != 0 || err != nil || string(data) != string(original) {
+					t.Fatalf("uninstall ran %d DNS commands with a CLI owner, snapshot = %s, %v", commands, data, err)
+				}
+			case test.wifiAbsent:
+				if err != nil || !strings.Contains(string(data), `"pendingRepair":true`) || !strings.Contains(string(data), "8.8.8.8") {
+					t.Fatalf("uninstall lost Wi-Fi's pending snapshot: %s, %v", data, err)
+				}
+			case test.repairErr != nil:
+				if err != nil || string(data) != string(original) {
+					t.Fatalf("failed repair lost the DNS snapshot: %s, %v", data, err)
+				}
+			case !errors.Is(err, os.ErrNotExist):
+				t.Fatalf("conditional repair retained dns.armed: %v", err)
+			}
+			for _, path := range []string{e.paths.Binary, e.paths.Service, e.paths.Owner} {
+				_, err := os.Stat(path)
+				if test.repairErr != nil {
+					if err != nil {
+						t.Errorf("%s missing after failed DNS repair: %v", path, err)
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s remains after uninstall: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoveDarwinBootoutTimeoutLeavesDNSAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, cmds, _ := fakeEnv(t)
+		e.darwinTimeout = 2 * time.Second
+		e.bootoutPoll = time.Second
+		e.sleep = func(delay time.Duration) {
+			*cmds = append(*cmds, "wait")
+			time.Sleep(delay)
+		}
+		run := e.run
+		e.run = func(name string, args ...string) error {
+			_ = run(name, args...)
+			return nil
+		}
+		useHelperRemoveDNS(t, func() *sysdns.Manager {
+			t.Fatal("DNS restore raced with the still-loaded helper")
+			return nil
+		})
+		if err := remove(e, "darwin"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("remove returned %v, want deadline exceeded while the helper is loaded", err)
+		}
+		want := []string{
+			"ctl print system/" + Label, "ctl bootout system/" + Label,
+			"ctl print system/" + Label, "wait",
+			"ctl print system/" + Label, "wait",
+		}
+		if got := *cmds; !reflect.DeepEqual(got, want) {
+			t.Fatalf("bootout timeout commands %v, want %v", got, want)
+		}
+	})
+}
+
+func TestRemoveDarwinInconclusiveLaunchctlKeepsFiles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, _, _ := fakeEnv(t)
+		for _, path := range []string{e.paths.Binary, e.paths.Service} {
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("installed"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.darwinTimeout = 350 * time.Millisecond
+		ioErr := errors.New("input/output error")
+		bootedOut := false
+		prints := 0
+		e.runCtx = func(_ context.Context, _ string, args ...string) (string, int, error) {
+			if args[0] == "bootout" {
+				bootedOut = true
+			} else if !bootedOut {
+				return "", 0, nil
+			} else {
+				prints++
+			}
+			return "Input/output error", 5, ioErr
+		}
+		useHelperRemoveDNS(t, func() *sysdns.Manager {
+			t.Fatal("DNS restore ran without confirmed launchd absence")
+			return nil
+		})
+		if err := remove(e, "darwin"); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ioErr) {
+			t.Fatalf("remove returned %v, want deadline exceeded with the launchctl error", err)
+		}
+		if prints < 2 {
+			t.Fatalf("ran %d post-bootout prints, want retries", prints)
+		}
+		for _, path := range []string{e.paths.Binary, e.paths.Service} {
+			if got, err := os.ReadFile(path); err != nil || string(got) != "installed" {
+				t.Errorf("%s = %q, %v, want the installed file", path, got, err)
+			}
+		}
+	})
+}
+
+func TestDarwinInstallAndRemoveAreSerialized(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, _, _ := fakeEnv(t)
+		e.runCtx = func(_ context.Context, _ string, args ...string) (string, int, error) {
+			if args[0] == "print" {
+				return "", 113, errors.New("exit status 113")
+			}
+			return "", 0, nil
+		}
+		if err := install(e, "darwin", 501); err != nil {
+			t.Fatal(err)
+		}
+
+		armed := seedArmedWiFiDNS(t)
+		network := &networkDNSFixture{services: helperNetworkHeader + "Wi-Fi\n", resolvers: map[string]string{"Wi-Fi": sysdns.TUNDNSAddress}}
+		entered, release := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		defer resume()
+		network.beforeRead = func(ctx context.Context) error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		useHelperRemoveDNS(t, func() *sysdns.Manager {
+			return sysdns.New(sysdns.Networksetup{RunContext: network.run}, armed)
+		})
+		removed := make(chan error, 1)
+		go func() { removed <- remove(e, "darwin") }()
+		awaitHelperResult(t, entered, "remove to reach DNS restore")
+
+		staging := make(chan struct{})
+		upgrade := e
+		upgrade.exe = func() (string, error) {
+			close(staging)
+			return e.exe()
+		}
+		installed := make(chan error, 1)
+		go func() { installed <- install(upgrade, "darwin", 502) }()
+		synctest.Wait()
+		select {
+		case <-staging:
+			t.Error("install began staging while remove was restoring DNS")
+		default:
+		}
+		resume()
+		if err := awaitHelperResult(t, removed, "remove to finish"); err != nil {
+			t.Error(err)
+		}
+		if err := awaitHelperResult(t, installed, "install to finish"); err != nil {
+			t.Error(err)
+		}
+		for path, want := range map[string]string{
+			e.paths.Binary: "binary", e.paths.Owner: "502\n", e.paths.Service: RenderPlist(e.paths.Binary),
+		} {
+			if got, err := os.ReadFile(path); err != nil || string(got) != want {
+				t.Errorf("%s = %q, %v, want %q", path, got, err, want)
+			}
+		}
+	})
+}
+
+func TestHelperFileLockKeepsInodeAndHonorsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "run", "helper.lock")
+		lock, err := acquireFileLock(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Unlock()
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		if contender, err := acquireFileLockCtx(ctx, path); !errors.Is(err, context.DeadlineExceeded) {
+			contender.Unlock()
+			t.Fatalf("contended lock returned %v, want deadline exceeded", err)
+		}
+		lock.Unlock()
+		reacquired, err := acquireFileLock(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reacquired.Unlock()
+		after, err := os.Stat(path)
+		if err != nil || !os.SameFile(before, after) || after.Mode().Perm() != 0600 {
+			t.Fatalf("lock inode or mode changed after reacquiring: %v, %v", after, err)
+		}
+	})
 }
 
 func TestInstallRefusesBadUID(t *testing.T) {

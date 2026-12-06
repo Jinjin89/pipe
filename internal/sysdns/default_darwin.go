@@ -7,14 +7,24 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+
+	"pipe/internal/localfile"
 )
 
+const darwinPreferencesPath = "/Library/Preferences/SystemConfiguration/preferences.plist"
+
 func NewDefault() *Manager {
-	return New(Networksetup{RunContext: ExecRunnerContext, PrefsSignature: darwinPreferencesSignature}, defaultArmedPath)
+	return New(Networksetup{
+		RunContext:     ExecRunnerContext,
+		PrefsSignature: darwinPreferencesSignature,
+		ReadPreferences: func() ([]byte, error) {
+			return localfile.Read(darwinPreferencesPath, 4<<20, false)
+		},
+	}, defaultArmedPath)
 }
 
 func darwinPreferencesSignature() (string, bool) {
-	info, err := os.Stat("/Library/Preferences/SystemConfiguration/preferences.plist")
+	info, err := os.Stat(darwinPreferencesPath)
 	if err != nil {
 		return "", false
 	}

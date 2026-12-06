@@ -41,13 +41,14 @@ const (
 	msgNewer        = "Pipe Helper is newer than this app. Update Pipe first."
 	msgUnsupported  = "Pipe Helper isn't available on this system."
 
-	infoTTL      = 3 * time.Second
-	helloTimeout = time.Second
-	statusLimit  = 2 * time.Second
-	stopLimit    = 20 * time.Second
-	startLimit   = 30 * time.Second
-	quickLimit   = 10 * time.Second
-	settleLimit  = 5 * time.Second
+	infoTTL          = 3 * time.Second
+	helloTimeout     = time.Second
+	statusLimit      = 2 * time.Second
+	stopLimit        = 20 * time.Second
+	startLimit       = 30 * time.Second
+	quickLimit       = 10 * time.Second
+	settleLimit      = 10 * time.Second
+	linuxSettleLimit = 5 * time.Second
 )
 
 // holdRetry is the pause before the hold is dialled again (a variable for tests).
@@ -68,14 +69,16 @@ type Remote struct {
 	openImage   func(string) (*os.File, error)
 	dialContext func(context.Context, string, string) (net.Conn, error)
 
-	mu        sync.Mutex
-	info      Info
-	infoAt    time.Time
-	holdStop  context.CancelFunc
-	holdDone  chan struct{}
-	syncMu    sync.Mutex
-	logCursor uint64 // the helper's log position; kept across sessions
-	onChange  func()
+	mu            sync.Mutex
+	info          Info
+	infoAt        time.Time
+	infoSeq       uint64
+	infoCachedSeq uint64
+	holdStop      context.CancelFunc
+	holdDone      chan struct{}
+	syncMu        sync.Mutex
+	logCursor     uint64 // the helper's log position; kept across sessions
+	onChange      func()
 }
 
 // OnChange sets the function called when a running session ends without the
@@ -160,13 +163,26 @@ func exchange(conn net.Conn, method string, params any) (Response, error) {
 }
 
 func (r *Remote) sessionCall(method string, opts clientctl.Options) error {
+	return r.sessionCallContext(context.Background(), method, opts)
+}
+
+func (r *Remote) sessionCallContext(ctx context.Context, method string, opts clientctl.Options) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	wire, err := EncodeOptions(opts)
 	if err != nil {
 		return err
 	}
 	// An older helper can silently ignore new option fields.
 	r.dropInfo()
-	info := r.Info()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info := r.InfoContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	switch info.State {
 	case StateMissing:
 		return errors.New(msgNotAnswering)
@@ -178,12 +194,23 @@ func (r *Remote) sessionCall(method string, opts clientctl.Options) error {
 	default:
 		return errors.New(info.Note)
 	}
-	_, err = r.call(context.Background(), startLimit, method, wire, nil)
+	_, err = r.call(ctx, startLimit, method, wire, nil)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	return err
 }
 
 func (r *Remote) Start(opts clientctl.Options) error {
-	if err := r.sessionCall("start", opts); err != nil {
+	return r.StartContext(context.Background(), opts)
+}
+
+// StartContext starts a session with a cancellable Helper request.
+func (r *Remote) StartContext(ctx context.Context, opts clientctl.Options) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := r.sessionCallContext(ctx, "start", opts); err != nil {
 		return err
 	}
 	r.startHold()
@@ -210,8 +237,13 @@ func (r *Remote) Stop() error {
 }
 
 func (r *Remote) Status() clientctl.Status {
+	return r.StatusContext(context.Background())
+}
+
+// StatusContext reports session status using a cancellable Helper request.
+func (r *Remote) StatusContext(ctx context.Context) clientctl.Status {
 	var st clientctl.Status
-	if _, err := r.call(context.Background(), statusLimit, "status", nil, &st); err != nil {
+	if _, err := r.call(ctx, statusLimit, "status", nil, &st); err != nil {
 		return clientctl.Status{State: clientctl.StateError, LastError: msgNotAnswering, Routes: map[string]clientctl.RouteLatency{}}
 	}
 	if st.Routes == nil {
@@ -242,24 +274,43 @@ func (r *Remote) TestRoutes(ctx context.Context) map[string]clientctl.RouteLaten
 
 // Info reports the helper state, cached for 3 s.
 func (r *Remote) Info() Info {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.info.State != "" && time.Since(r.infoAt) < infoTTL {
-		return r.info
+	return r.InfoContext(context.Background())
+}
+
+// InfoContext reports the Helper state and uses ctx for an uncached probe.
+func (r *Remote) InfoContext(ctx context.Context) Info {
+	if err := ctx.Err(); err != nil {
+		return Info{State: StateError, Note: err.Error()}
 	}
-	r.info = r.probe()
-	r.infoAt = time.Now()
-	return r.info
+	r.mu.Lock()
+	if r.info.State != "" && time.Since(r.infoAt) < infoTTL {
+		info := r.info
+		r.mu.Unlock()
+		return info
+	}
+	r.infoSeq++
+	seq := r.infoSeq
+	r.mu.Unlock()
+
+	info := r.probeContext(ctx)
+	r.mu.Lock()
+	if ctx.Err() == nil && seq > r.infoCachedSeq {
+		r.info, r.infoAt, r.infoCachedSeq = info, time.Now(), seq
+	}
+	r.mu.Unlock()
+	return info
 }
 
 func (r *Remote) dropInfo() {
 	r.mu.Lock()
+	r.infoSeq++
+	r.infoCachedSeq = r.infoSeq
 	r.info = Info{}
 	r.infoAt = time.Time{}
 	r.mu.Unlock()
 }
 
-func (r *Remote) probe() Info {
+func (r *Remote) probeContext(ctx context.Context) Info {
 	if r.socket == "" {
 		return Info{State: StateUnsupported, Note: msgUnsupported}
 	}
@@ -267,7 +318,7 @@ func (r *Remote) probe() Info {
 		Version  string `json:"version"`
 		Protocol int    `json:"protocol"`
 	}
-	absent, err := r.call(context.Background(), helloTimeout, "hello", nil, &hello)
+	absent, err := r.call(ctx, helloTimeout, "hello", nil, &hello)
 	switch {
 	case absent:
 		return Info{State: StateMissing, Note: msgMissing}
@@ -573,7 +624,11 @@ func (r *Remote) elevate(remove bool) error {
 }
 
 func (r *Remote) settle(want string) error {
-	deadline := time.Now().Add(settleLimit)
+	limit := settleLimit
+	if r.goos == "linux" {
+		limit = linuxSettleLimit
+	}
+	deadline := time.Now().Add(limit)
 	for {
 		r.dropInfo()
 		info := r.Info()

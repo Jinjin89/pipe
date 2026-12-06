@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"pipe/internal/clientctl"
 	"pipe/internal/config"
@@ -185,16 +186,62 @@ type clientDNS interface {
 	Servers() []netip.AddrPort
 }
 
+var clientDNSRepairRetrySchedule = []time.Duration{time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second, 5 * time.Second}
+
+func repairClientDNS(ctx context.Context, dns clientDNS) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	repair := dns.Repair
+	if repairer, ok := dns.(interface{ RepairContext(context.Context) error }); ok {
+		repair = func() error { return repairer.RepairContext(ctx) }
+	}
+	err := repair()
+	for _, delay := range clientDNSRepairRetrySchedule {
+		if !errors.Is(err, sysdns.ErrNoNetworkServices) && !errors.Is(err, sysdns.ErrServicesChanged) {
+			break
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		err = repair()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, sysdns.ErrNetworkServicesPending) {
+		return nil
+	}
+	return err
+}
+
 func runClientSession(ctx context.Context, ctl clientSession, options clientctl.Options, dns clientDNS, failoverErrors <-chan error, stderr io.Writer) (runErr error) {
 	if dns != nil {
-		if err := dns.Repair(); err != nil {
+		if owner, ok := dns.(interface {
+			AcquireOwner(context.Context) (func(), error)
+		}); ok {
+			releaseOwner, err := owner.AcquireOwner(ctx)
+			if err != nil {
+				return fmt.Errorf("acquire system DNS ownership: %w", err)
+			}
+			// Release after the later teardown defer has restored DNS.
+			defer releaseOwner()
+		}
+		if err := repairClientDNS(ctx, dns); err != nil {
 			return fmt.Errorf("repair system DNS: %w", err)
 		}
 		ctl.SetLANDNSServers(dns.Servers)
 	}
 	dnsCtx, cancelDNS := context.WithCancel(ctx)
 	var dnsMu sync.Mutex
-	var dnsClosed, dnsSetAttempted bool
+	var dnsClosed, dnsSetAttempted, dnsCommitted bool
 	var dnsSets sync.WaitGroup
 	closeDNS := func() bool {
 		dnsMu.Lock()
@@ -210,8 +257,15 @@ func runClientSession(ctx context.Context, ctl clientSession, options clientctl.
 		}
 		// Closing admission under dnsMu lets us wait for every admitted setter.
 		dnsSets.Wait()
-		if err := dns.Restore(); err != nil {
-			return fmt.Errorf("restore system DNS: %w", err)
+		dnsMu.Lock()
+		committed := dnsCommitted
+		dnsMu.Unlock()
+		if committed {
+			if err := dns.Restore(); err != nil {
+				return fmt.Errorf("restore system DNS: %w", err)
+			}
+		} else if err := dns.Repair(); err != nil {
+			return fmt.Errorf("repair system DNS: %w", err)
 		}
 		return nil
 	})
@@ -227,7 +281,7 @@ func runClientSession(ctx context.Context, ctl clientSession, options clientctl.
 		runErr = errors.Join(runErr, stopErr, restoreDNS())
 	}()
 	var printStarted sync.Once
-	if err := ctl.StartWithReady(options, func() error {
+	ready := func() error {
 		dnsMu.Lock()
 		if dnsClosed || dnsCtx.Err() != nil {
 			dnsMu.Unlock()
@@ -245,6 +299,13 @@ func runClientSession(ctx context.Context, ctl clientSession, options clientctl.
 			} else if err = dnsCtx.Err(); err == nil {
 				err = dns.Set()
 			}
+			if err == nil {
+				dnsMu.Lock()
+				if !dnsClosed && dnsCtx.Err() == nil {
+					dnsCommitted = true
+				}
+				dnsMu.Unlock()
+			}
 			dnsSets.Done()
 			if err != nil {
 				return fmt.Errorf("set system DNS: %w", err)
@@ -261,7 +322,16 @@ func runClientSession(ctx context.Context, ctl clientSession, options clientctl.
 			}
 		})
 		return nil
-	}); err != nil {
+	}
+	var err error
+	if starter, ok := ctl.(interface {
+		StartWithReadyContext(context.Context, clientctl.Options, func() error) error
+	}); ok {
+		err = starter.StartWithReadyContext(ctx, options, ready)
+	} else {
+		err = ctl.StartWithReady(options, ready)
+	}
+	if err != nil {
 		return err
 	}
 	select {

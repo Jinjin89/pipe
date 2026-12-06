@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -68,6 +69,13 @@ type Server struct {
 	via           atomic.Value // "", "proxy" or "tun": which controller owns the session; written under mu
 	changes       chan struct{}
 
+	connectMu       sync.Mutex // leaf lock for pending connects and their status
+	nextConnectID   uint64
+	pendingConnects map[uint64]context.CancelFunc
+	pendingStatus   pendingConnectStatus
+	lastStatus      StatusResponse
+	hasLastStatus   bool
+
 	profileTests     map[string]bool           // saved names with probes in flight, true for invalidated results, under mu
 	profileTestDone  chan struct{}             // closed and replaced when a probe releases its slot, under mu
 	profileCountries map[profileExitKey]string // session cache under mu
@@ -92,6 +100,7 @@ func NewServer(cfg Config) *Server {
 		sess:     newSessions(),
 		changes:  make(chan struct{}, 1),
 
+		pendingConnects:  make(map[uint64]context.CancelFunc),
 		profileTests:     make(map[string]bool),
 		profileTestDone:  make(chan struct{}),
 		profileCountries: make(map[profileExitKey]string),
@@ -100,7 +109,9 @@ func NewServer(cfg Config) *Server {
 	s.host.Store("")
 	if cfg.Helper != nil {
 		cfg.Helper.OnChange(s.notify)
-		s.reattachTUNLocked()
+	}
+	if _, reattached := s.reattachTUNLocked(); !reattached {
+		s.cacheStatusLocked(clientctl.Status{State: clientctl.StateOff}, s.cachedHelperInfo())
 	}
 	return s
 }
@@ -180,25 +191,49 @@ func (s *Server) holdHelperSession(st clientctl.Status) {
 
 // reattachTUNLocked checks for a session left by a previous app instance.
 func (s *Server) reattachTUNLocked() (clientctl.Status, bool) {
+	return s.reattachTUNLockedContext(context.Background())
+}
+
+func (s *Server) reattachTUNLockedContext(ctx context.Context) (clientctl.Status, bool) {
 	h := s.cfg.Helper
-	if s.closed || s.getVia() != "" || h == nil {
+	if s.closed || s.getVia() != "" || h == nil || ctx.Err() != nil {
 		return clientctl.Status{}, false
 	}
-	st := h.Status()
-	if tunStopped(st) {
+	st := helperStatusContext(ctx, h)
+	if ctx.Err() != nil || tunStopped(st) {
 		return st, false
 	}
+	var info helper.Info
 	if !st.Guarded && !running(st) {
 		// An installed Helper with indeterminate status can still own capture.
-		switch h.Info().State {
+		info = helperInfoContext(ctx, h)
+		if ctx.Err() != nil {
+			return st, false
+		}
+		switch info.State {
 		case helper.StateOK, helper.StateOutdated, helper.StateNewer, helper.StateError:
 		default:
 			return st, false
 		}
+	} else {
+		info = s.cachedHelperInfo()
+		if info.State == "" {
+			info.State = helper.StateOK
+		}
 	}
 	s.setVia(viaTUN)
+	s.cacheStatusLocked(st, info)
 	s.holdHelperSession(st)
 	return st, true
+}
+
+func helperStatusContext(ctx context.Context, h Helper) clientctl.Status {
+	if status, ok := h.(interface {
+		StatusContext(context.Context) clientctl.Status
+	}); ok {
+		return status.StatusContext(ctx)
+	}
+	return h.Status()
 }
 
 // active is the controller that owns the current session: Pipe Helper while
@@ -216,6 +251,15 @@ func (s *Server) helperInfo() helper.Info {
 		return helper.Info{State: helper.StateUnsupported, Note: "TUN isn't available on this system yet."}
 	}
 	return s.cfg.Helper.Info()
+}
+
+func (s *Server) cachedHelperInfo() helper.Info {
+	if s.cfg.Helper == nil {
+		return s.helperInfo()
+	}
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	return s.lastStatus.Helper
 }
 
 type apiError struct {
@@ -489,10 +533,65 @@ type StatusResponse struct {
 	Measurement     *profileTestResponse `json:"measurement,omitempty"`
 }
 
+type pendingConnectStatus struct {
+	active   bool
+	response StatusResponse
+}
+
+func cloneStatusResponse(resp StatusResponse) StatusResponse {
+	resp.Routes = maps.Clone(resp.Routes)
+	if resp.IPv6Available != nil {
+		resp.IPv6Available = new(*resp.IPv6Available)
+	}
+	if resp.LatencyMs != nil {
+		resp.LatencyMs = new(*resp.LatencyMs)
+	}
+	if resp.ConnectedSince != nil {
+		resp.ConnectedSince = new(*resp.ConnectedSince)
+	}
+	if resp.Measurement != nil {
+		resp.Measurement = new(*resp.Measurement)
+		resp.Measurement.Routes = maps.Clone(resp.Measurement.Routes)
+	}
+	return resp
+}
+
 func (s *Server) status() StatusResponse {
-	s.mu.Lock()
+	s.connectMu.Lock()
+	pending := s.pendingStatus
+	s.connectMu.Unlock()
+	if pending.active {
+		return cloneStatusResponse(pending.response)
+	}
+	if !s.mu.TryLock() {
+		s.connectMu.Lock()
+		pending, last, haveLast := s.pendingStatus, s.lastStatus, s.hasLastStatus
+		s.connectMu.Unlock()
+		if pending.active {
+			return cloneStatusResponse(pending.response)
+		}
+		if haveLast {
+			return cloneStatusResponse(last)
+		}
+		return s.offStatus()
+	}
 	defer s.mu.Unlock()
 	return s.statusLocked()
+}
+
+func (s *Server) offStatus() StatusResponse {
+	mode, tier, port, _ := s.store.StatusFields(nil)
+	resp := StatusResponse{
+		Status: clientctl.Status{
+			State: clientctl.StateOff, Mode: mode, TierPreference: tier,
+			Listen: fmt.Sprintf("127.0.0.1:%d", port), Routes: map[string]clientctl.RouteLatency{},
+		},
+		SystemProxy: "off",
+	}
+	if s.cfg.Helper == nil {
+		resp.Helper = s.helperInfo()
+	}
+	return resp
 }
 
 func (s *Server) statusLocked() StatusResponse {
@@ -511,16 +610,19 @@ func (s *Server) statusLocked() StatusResponse {
 		// A failed status RPC leaves the Helper's session indeterminate.
 		if s.cfg.Helper == nil || tunStopped(st) {
 			s.setVia("")
-			via = ""
 		} else if !reattached {
 			s.holdHelperSession(st)
 		}
 	} else if !running(st) && s.proxyRestore == proxyRestoreNone && (via != "" || s.proxyOn) {
 		if !s.proxyOn || s.clearProxyLocked() == nil {
 			s.setVia("")
-			via = ""
 		}
 	}
+	return s.cacheStatusLocked(st, s.helperInfo())
+}
+
+// cacheStatusLocked publishes an observed state without querying a controller.
+func (s *Server) cacheStatusLocked(st clientctl.Status, info helper.Info) StatusResponse {
 	savedMode, savedTier, savedPort, measurement := s.store.StatusFields(s.profiles)
 	if st.Mode == "" || st.TierPreference == "" {
 		// While off the controller has no choice yet; show the saved ones.
@@ -534,7 +636,8 @@ func (s *Server) statusLocked() StatusResponse {
 	if st.Routes == nil {
 		st.Routes = map[string]clientctl.RouteLatency{}
 	}
-	resp := StatusResponse{Status: st, SystemProxy: "off", Via: via, Helper: s.helperInfo(), Measurement: measurement}
+	via := s.getVia()
+	resp := StatusResponse{Status: st, SystemProxy: "off", Via: via, Helper: info, Measurement: measurement}
 	listen := st.Listen
 	if listen == "" {
 		listen = fmt.Sprintf("127.0.0.1:%d", savedPort)
@@ -546,11 +649,15 @@ func (s *Server) statusLocked() StatusResponse {
 		resp.SystemProxy, resp.SystemProxyNote = "error", s.proxyErr
 	case s.proxyOn:
 		resp.SystemProxy = "on"
-	case !s.cfg.Proxy.Supported() && (st.State == "on" || st.State == "connecting"):
+	case running(st) && !s.cfg.Proxy.Supported():
 		resp.SystemProxy = "unsupported"
 		resp.SystemProxyNote = "Local proxy only: set your apps to " + listen
 	}
-	return resp
+	cached := cloneStatusResponse(resp)
+	s.connectMu.Lock()
+	s.lastStatus, s.hasLastStatus = cached, true
+	s.connectMu.Unlock()
+	return cloneStatusResponse(cached)
 }
 
 func (s *Server) options(name string) (clientctl.Options, string, error) {
@@ -616,20 +723,78 @@ func (s *Server) sessionActive(st clientctl.Status) bool {
 	return running(st) || st.Guarded || (s.getVia() == viaTUN && !tunStopped(st))
 }
 
+func (s *Server) registerPendingConnect(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	s.connectMu.Lock()
+	s.nextConnectID++
+	id := s.nextConnectID
+	s.pendingConnects[id] = cancel
+	s.connectMu.Unlock()
+	return ctx, func() {
+		cancel()
+		s.connectMu.Lock()
+		delete(s.pendingConnects, id)
+		s.connectMu.Unlock()
+	}
+}
+
+func (s *Server) cancelPendingConnects() {
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	for _, cancel := range s.pendingConnects {
+		cancel()
+	}
+}
+
 func (s *Server) connect() (any, error) {
+	return s.connectContext(context.Background())
+}
+
+func (s *Server) connectContext(ctx context.Context) (any, error) {
 	defer s.notify()
+	connectCtx, cleanup := s.registerPendingConnect(ctx)
+	defer cleanup()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.connectLocked()
+	return s.connectLocked(connectCtx)
+}
+
+func (s *Server) beginConnectStatus(via string, opts clientctl.Options) func() {
+	resp := StatusResponse{
+		Status: clientctl.Status{
+			State: clientctl.StateConnecting, Mode: opts.Mode, TierPreference: string(opts.Tier),
+			Profile: opts.Profile.Name, Server: opts.Profile.Host, Listen: opts.Listen,
+			RescueAvailable: opts.Profile.CDN != "",
+			Routes:          map[string]clientctl.RouteLatency{},
+		},
+		Via: via, SystemProxy: "off",
+	}
+	if s.cfg.Helper == nil {
+		resp.Helper = s.helperInfo()
+	}
+	s.connectMu.Lock()
+	if s.hasLastStatus {
+		resp.Helper = s.lastStatus.Helper
+	}
+	s.pendingStatus = pendingConnectStatus{active: true, response: resp}
+	s.connectMu.Unlock()
+	s.notify()
+	return func() {
+		s.connectMu.Lock()
+		s.pendingStatus = pendingConnectStatus{}
+		s.connectMu.Unlock()
+	}
 }
 
 // connectLocked starts the saved profile through Pipe Helper (TUN) or the
 // local controller, stopping the other one first. s.mu is held.
-func (s *Server) connectLocked() (any, error) {
+func (s *Server) connectLocked(connectCtx context.Context) (any, error) {
+	if err := connectCtx.Err(); err != nil {
+		return nil, err
+	}
 	if s.closed {
 		return nil, errors.New("Pipe is quitting")
 	}
-	s.reattachTUNLocked()
 	data := s.store.Snapshot()
 	if data.Active == "" {
 		return nil, bad("Add your server first.")
@@ -638,13 +803,26 @@ func (s *Server) connectLocked() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	via := viaProxy
 	if data.Settings.TUN {
-		if s.cfg.Helper == nil {
-			return nil, bad("TUN isn't available on this system yet.")
-		}
-		if err := s.needHelper(); err != nil {
+		via = viaTUN
+	}
+	clearStatus := s.beginConnectStatus(via, opts)
+	defer clearStatus()
+	s.reattachTUNLockedContext(connectCtx)
+	if err := connectCtx.Err(); err != nil {
+		return nil, err
+	}
+	if data.Settings.TUN {
+		h := s.cfg.Helper
+		info, err := s.needHelperContext(connectCtx)
+		if err != nil {
 			return nil, err
 		}
+		s.connectMu.Lock()
+		s.pendingStatus.response.Helper = info
+		s.connectMu.Unlock()
+		s.notify()
 		if s.getVia() != viaTUN {
 			if err := s.clearProxyLocked(); err != nil {
 				return nil, err
@@ -653,17 +831,36 @@ func (s *Server) connectLocked() (any, error) {
 				return nil, err
 			}
 			s.setVia("")
+			s.cacheStatusLocked(clientctl.Status{State: clientctl.StateOff}, info)
+		}
+		if err := connectCtx.Err(); err != nil {
+			return nil, err
 		}
 		opts.TUN = true
 		s.setVia(viaTUN)
 		s.updates.CancelDirect()
-		if err := s.cfg.Helper.Start(opts); err != nil {
-			st := s.cfg.Helper.Status()
+		if starter, ok := h.(interface {
+			StartContext(context.Context, clientctl.Options) error
+		}); ok {
+			err = starter.StartContext(connectCtx, opts)
+		} else {
+			err = h.Start(opts)
+		}
+		if ctxErr := connectCtx.Err(); ctxErr != nil {
+			// Keep TUN ownership until Shutdown confirms the Helper stopped.
+			return nil, ctxErr
+		}
+		if err != nil {
+			st := helperStatusContext(connectCtx, h)
+			if ctxErr := connectCtx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if tunStopped(st) {
 				s.setVia("")
 			} else {
 				s.holdHelperSession(st)
 			}
+			s.cacheStatusLocked(st, info)
 			if errors.Is(err, helper.ErrOutdated) || errors.Is(err, helper.ErrNewer) {
 				return nil, err
 			}
@@ -680,11 +877,18 @@ func (s *Server) connectLocked() (any, error) {
 	if err := s.stopHelperLocked(); err != nil {
 		return nil, err
 	}
+	if err := connectCtx.Err(); err != nil {
+		return nil, err
+	}
 	s.setVia("")
 	opts.TUN = false
 	s.updates.CancelDirect()
 	if err := s.cfg.Controller.Start(opts); err != nil {
+		s.cacheStatusLocked(s.cfg.Controller.Status(), s.cachedHelperInfo())
 		return nil, &apiError{status: http.StatusBadGateway, msg: friendly(err)}
+	}
+	if err := connectCtx.Err(); err != nil {
+		return nil, err
 	}
 	s.setVia(viaProxy)
 	s.liveProfile = profileIdentity{data.Active, rev}
@@ -696,21 +900,42 @@ func (s *Server) connectLocked() (any, error) {
 
 // needHelper reports which component needs an update when the Helper is incompatible.
 func (s *Server) needHelper() error {
-	if s.cfg.Helper == nil {
-		return bad("TUN isn't available on this system yet.")
+	_, err := s.needHelperContext(context.Background())
+	return err
+}
+
+func helperInfoContext(ctx context.Context, h Helper) helper.Info {
+	if probe, ok := h.(interface {
+		InfoContext(context.Context) helper.Info
+	}); ok {
+		return probe.InfoContext(ctx)
 	}
-	info := s.cfg.Helper.Info()
+	return h.Info()
+}
+
+func (s *Server) needHelperContext(ctx context.Context) (helper.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return helper.Info{}, err
+	}
+	h := s.cfg.Helper
+	if h == nil {
+		return helper.Info{}, bad("TUN isn't available on this system yet.")
+	}
+	info := helperInfoContext(ctx, h)
+	if err := ctx.Err(); err != nil {
+		return info, err
+	}
 	switch info.State {
 	case helper.StateOK:
-		return nil
+		return info, nil
 	case helper.StateNewer:
-		return helper.ErrNewer
+		return info, helper.ErrNewer
 	}
 	msg := info.Note
 	if msg == "" {
 		msg = "Pipe Helper isn't ready."
 	}
-	return &apiError{status: http.StatusConflict, msg: msg, code: "needHelper"}
+	return info, &apiError{status: http.StatusConflict, msg: msg, code: "needHelper"}
 }
 
 func (s *Server) setProxyLocked(port int) {
@@ -745,23 +970,27 @@ func (s *Server) stopHelperLocked() error {
 	if s.getVia() != viaTUN {
 		return nil
 	}
+	info := s.cachedHelperInfo()
 	if h := s.cfg.Helper; h != nil {
 		if err := h.Stop(); err != nil {
 			return fmt.Errorf("couldn't stop Pipe Helper: %w", err)
 		}
 		// An externally removed Helper can no longer send an Off status.
-		if !tunStopped(h.Status()) {
-			state := h.Info().State
-			if state != helper.StateMissing && state != helper.StateUnsupported {
+		if st := h.Status(); !tunStopped(st) {
+			info = h.Info()
+			if info.State != helper.StateMissing && info.State != helper.StateUnsupported {
+				s.cacheStatusLocked(st, info)
 				return errors.New("couldn't confirm that Pipe Helper stopped")
 			}
 		}
 	}
 	s.setVia("")
+	s.cacheStatusLocked(clientctl.Status{State: clientctl.StateOff}, info)
 	return nil
 }
 
 func (s *Server) disconnect() (any, error) {
+	s.cancelPendingConnects()
 	defer s.notify()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -787,11 +1016,13 @@ func (s *Server) Shutdown() error {
 		return err
 	}
 	s.setVia("")
+	s.cacheStatusLocked(clientctl.Status{State: clientctl.StateOff}, s.cachedHelperInfo())
 	return nil
 }
 
 // Close is Shutdown for callers that don't hold the lock.
 func (s *Server) Close() error {
+	s.cancelPendingConnects()
 	defer s.notify()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -809,16 +1040,47 @@ func (s *Server) Close() error {
 
 // ConnectIfConfigured connects at launch when the user asked for it.
 func (s *Server) ConnectIfConfigured() error {
+	return s.ConnectIfConfiguredContext(context.Background())
+}
+
+// ConnectIfConfiguredContext uses ctx for the connect-on-launch attempt.
+func (s *Server) ConnectIfConfiguredContext(ctx context.Context) error {
+	if connect := s.PrepareAutoConnect(ctx); connect != nil {
+		return connect()
+	}
+	return nil
+}
+
+// PrepareAutoConnect registers the launch attempt. The caller runs the returned
+// function once, even if the attempt has since been canceled.
+func (s *Server) PrepareAutoConnect(ctx context.Context) func() error {
 	if s.getVia() == viaTUN || !s.store.Snapshot().Settings.ConnectOnLaunch {
 		return nil
 	}
-	_, err := s.connect()
-	return err
+	connectCtx, cleanup := s.registerPendingConnect(ctx)
+	return func() error {
+		defer s.notify()
+		defer cleanup()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := connectCtx.Err(); err != nil {
+			return err
+		}
+		if s.closed || s.getVia() != "" {
+			return nil
+		}
+		_, err := s.connectLocked(connectCtx)
+		return err
+	}
 }
 
 // transact saves a change and applies it live while holding s.mu. If the live
 // step fails the saved data is rolled back and, best effort, re-applied.
 func (s *Server) transact(mutate func(*appData), live func() error) error {
+	return s.transactContext(context.Background(), mutate, live)
+}
+
+func (s *Server) transactContext(ctx context.Context, mutate func(*appData), live func() error) error {
 	old := s.store.Snapshot()
 	if err := s.store.Update(mutate); err != nil {
 		return err
@@ -828,7 +1090,7 @@ func (s *Server) transact(mutate func(*appData), live func() error) error {
 	}
 	if err := live(); err != nil {
 		_ = s.store.Update(func(d *appData) { *d = old })
-		if running(s.active().Status()) {
+		if ctx.Err() == nil && running(s.active().Status()) {
 			_ = s.applyLiveLocked(true)
 		}
 		return err
@@ -1277,6 +1539,8 @@ func (s *Server) putSettings(r *http.Request) (any, error) {
 // and the in-process setters).
 func (s *Server) updateSettings(next Settings) (any, error) {
 	defer s.notify()
+	connectCtx, cleanup := s.registerPendingConnect(context.Background())
+	defer cleanup()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	before := s.store.Snapshot().Settings
@@ -1288,7 +1552,7 @@ func (s *Server) updateSettings(next Settings) (any, error) {
 	}
 	if next.TUN && !before.TUN {
 		// Nothing is saved when Pipe Helper isn't ready.
-		if err := s.needHelper(); err != nil {
+		if _, err := s.needHelperContext(connectCtx); err != nil {
 			return nil, err
 		}
 	}
@@ -1316,7 +1580,7 @@ func (s *Server) updateSettings(next Settings) (any, error) {
 	apply := func() error {
 		if switched {
 			// Reconnect through the other path (also arms or clears the proxy).
-			_, err := s.connectLocked()
+			_, err := s.connectLocked(connectCtx)
 			return err
 		}
 		// Re-checked under the lock: a concurrent disconnect can't be
@@ -1339,7 +1603,7 @@ func (s *Server) updateSettings(next Settings) (any, error) {
 		return nil
 	}
 	if err == nil {
-		err = s.transact(func(d *appData) { d.Settings = next }, apply)
+		err = s.transactContext(connectCtx, func(d *appData) { d.Settings = next }, apply)
 	}
 	if err != nil {
 		if clearedOldProxy && before.SystemProxy && s.getVia() == viaProxy {
@@ -1348,8 +1612,8 @@ func (s *Server) updateSettings(next Settings) (any, error) {
 				s.setProxyLocked(before.ListenPort)
 			}
 		}
-		if switched && s.getVia() == "" && !running(s.active().Status()) {
-			_, _ = s.connectLocked() // the saved settings are the old ones again
+		if switched && connectCtx.Err() == nil && s.getVia() == "" && !running(s.active().Status()) {
+			_, _ = s.connectLocked(connectCtx) // the saved settings are the old ones again
 		}
 		if next.StartAtLogin != before.StartAtLogin && s.cfg.Autostart != nil {
 			if before.StartAtLogin {
@@ -1397,6 +1661,7 @@ func (s *Server) removeHelper() (any, error) {
 	defer s.mu.Unlock()
 	if s.getVia() == viaTUN {
 		s.setVia("")
+		s.cacheStatusLocked(clientctl.Status{State: clientctl.StateOff}, helper.Info{State: helper.StateMissing})
 	}
 	if err := s.store.Update(func(d *appData) { d.Settings.TUN = false }); err != nil {
 		return nil, err

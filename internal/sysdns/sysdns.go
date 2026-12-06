@@ -5,6 +5,7 @@
 package sysdns
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"time"
 
 	"pipe/internal/localfile"
 	"pipe/internal/sysproxy"
@@ -22,6 +24,21 @@ const TUNDNSAddress = "172.19.0.2"
 const defaultArmedPath = "/Library/Application Support/io.pipe.helper/dns.armed"
 
 var ErrTUNProtected = errors.New("system DNS remains armed while TUN traffic is blocked")
+
+// ErrNoNetworkServices indicates that the OS reported no eligible network services.
+var ErrNoNetworkServices = errors.New("no enabled network services available")
+
+// ErrServicesChanged indicates that the current network services could not be verified.
+var ErrServicesChanged = errors.New("network services changed during system DNS operation")
+
+// ErrDNSOwned indicates that another Pipe process holds the DNS ownership lock.
+var ErrDNSOwned = errors.New("system DNS is owned by another Pipe process")
+
+// ErrDamagedArmedFile indicates that the saved DNS snapshot could not be decoded.
+var ErrDamagedArmedFile = errors.New("system DNS armed file is damaged")
+
+// ErrNetworkServicesPending indicates that only absent services still need repair.
+var ErrNetworkServicesPending = errors.New("system DNS repair is waiting for network services to return")
 
 // The controller and its DNS manager can be owned by separate components
 // in the same process. Serialize restore operations with guard acquisition.
@@ -62,6 +79,14 @@ type setContextBackend interface {
 	ApplyContext(ctx context.Context, saved json.RawMessage, allowSkip bool) error
 }
 
+type repairContextBackend interface {
+	RestoreIfAppliedContext(ctx context.Context, saved json.RawMessage) (json.RawMessage, error)
+}
+
+type restoreContextBackend interface {
+	RestoreContext(ctx context.Context, saved json.RawMessage) (json.RawMessage, error)
+}
+
 type fingerprintBackend interface {
 	applyWithFingerprint(ctx context.Context, saved json.RawMessage, applied *appliedFingerprint) error
 }
@@ -89,6 +114,44 @@ func ArmedPath() string { return defaultArmedPath }
 // Supported reports whether the manager can change system DNS.
 func (m *Manager) Supported() bool { return m.backend != nil }
 
+// TryAcquireOwner acquires the interprocess DNS lock without waiting and returns its release function.
+func (m *Manager) TryAcquireOwner() (func(), error) {
+	if m.backend == nil || m.armedPath == "" {
+		return func() {}, nil
+	}
+	return tryDNSOwnerLock(m.armedPath + ".lock")
+}
+
+// AcquireOwner waits for the interprocess DNS lock until ctx is canceled.
+func (m *Manager) AcquireOwner(ctx context.Context) (func(), error) {
+	if m.backend == nil || m.armedPath == "" {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		release, err := m.TryAcquireOwner()
+		if !errors.Is(err, ErrDNSOwned) {
+			if ctxErr := ctx.Err(); err == nil && ctxErr != nil {
+				release()
+				return nil, ctxErr
+			}
+			return release, err
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // Set saves the original DNS settings before pointing every enabled service at
 // Pipe's resolver. Repeated calls preserve the first snapshot.
 func (m *Manager) Set() error {
@@ -97,9 +160,14 @@ func (m *Manager) Set() error {
 
 // SetContext applies system DNS with cancellation. If cancellation interrupts
 // an apply, the armed snapshot is retained for Restore or Repair.
-func (m *Manager) SetContext(ctx context.Context) error {
+func (m *Manager) SetContext(ctx context.Context) (err error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer func() {
+		if err != nil {
+			m.applied = appliedFingerprint{}
+		}
+		m.mu.Unlock()
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -113,11 +181,10 @@ func (m *Manager) SetContext(ctx context.Context) error {
 		m.applied = appliedFingerprint{}
 	}
 	if wasArmed {
-		var existing armedFile
-		if json.Unmarshal(data, &existing) != nil || len(existing.Saved) == 0 {
-			return errors.New("system DNS armed file is damaged")
+		saved, err = decodeArmedSnapshot(data)
+		if err != nil {
+			return err
 		}
-		saved = existing.Saved
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -160,13 +227,13 @@ func (m *Manager) SetContext(ctx context.Context) error {
 		}
 		err = apply(saved)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			m.applied = appliedFingerprint{}
 			return ctxErr
 		}
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, errDNSServicesChanged) && attempt < 2 {
+		if errors.Is(err, ErrServicesChanged) && attempt < 2 {
+			m.applied = appliedFingerprint{}
 			extended, extErr := extend(saved)
 			if extErr != nil {
 				err = errors.Join(err, extErr)
@@ -186,7 +253,7 @@ func (m *Manager) SetContext(ctx context.Context) error {
 		if restoreProtection.guards != 0 {
 			return err
 		}
-		remaining, restoreErr := m.backend.Restore(saved)
+		remaining, restoreErr := m.restoreSnapshot(ctx, saved, true)
 		fileErr := m.saveRemaining(saved, remaining, restoreErr)
 		return errors.Join(err, restoreErr, fileErr)
 	}
@@ -195,20 +262,47 @@ func (m *Manager) SetContext(ctx context.Context) error {
 // Restore restores all saved service settings. It leaves the armed file in
 // place if restoration fails, so a later shutdown or startup can retry.
 func (m *Manager) Restore() error {
+	return m.RestoreContext(context.Background())
+}
+
+// RestoreContext restores saved DNS settings with caller cancellation.
+// It retains the armed snapshot needed to resume an interrupted restore.
+func (m *Manager) RestoreContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.restoreLocked(false)
+	return m.restoreLocked(ctx, false)
 }
 
 // Repair restores only services that still point at Pipe's resolver.
 func (m *Manager) Repair() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.restoreLocked(true)
+	return m.RepairContext(context.Background())
 }
 
-func (m *Manager) restoreLocked(onlyIfApplied bool) error {
+// RepairContext restores only services that still point at Pipe's resolver.
+// It retains the armed snapshot needed to resume an interrupted repair.
+func (m *Manager) RepairContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.restoreLocked(ctx, true)
+}
+
+func (m *Manager) restoreLocked(ctx context.Context, onlyIfApplied bool) error {
 	m.applied = appliedFingerprint{}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.backend == nil || m.armedPath == "" {
 		return nil
 	}
@@ -224,23 +318,57 @@ func (m *Manager) restoreLocked(onlyIfApplied bool) error {
 	if err != nil {
 		return err
 	}
-	var file armedFile
-	if err := json.Unmarshal(data, &file); err != nil || len(file.Saved) == 0 {
-		if err == nil {
-			err = errors.New("saved DNS settings are missing")
+	saved, err := decodeArmedSnapshot(data)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	remaining, err := m.restoreSnapshot(ctx, saved, onlyIfApplied)
+	if errors.Is(err, ErrDamagedArmedFile) {
+		return err
+	}
+	if fileErr := m.saveRemaining(saved, remaining, err); fileErr != nil {
+		if err == ErrNetworkServicesPending {
+			return fileErr
 		}
-		return fmt.Errorf("system DNS armed file is damaged: %w", err)
-	}
-	var remaining json.RawMessage
-	if onlyIfApplied {
-		remaining, err = m.backend.RestoreIfApplied(file.Saved)
-	} else {
-		remaining, err = m.backend.Restore(file.Saved)
-	}
-	if fileErr := m.saveRemaining(file.Saved, remaining, err); fileErr != nil {
 		err = errors.Join(err, fileErr)
 	}
 	return err
+}
+
+func decodeArmedSnapshot(data []byte) (json.RawMessage, error) {
+	var file armedFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrDamagedArmedFile, err)
+	}
+	saved := bytes.TrimSpace(file.Saved)
+	if len(saved) == 0 || string(saved) == "null" {
+		return nil, fmt.Errorf("%w: saved DNS settings are missing", ErrDamagedArmedFile)
+	}
+	return file.Saved, nil
+}
+
+func (m *Manager) restoreSnapshot(ctx context.Context, saved json.RawMessage, onlyIfApplied bool) (json.RawMessage, error) {
+	var remaining json.RawMessage
+	var err error
+	if onlyIfApplied {
+		if backend, ok := m.backend.(repairContextBackend); ok {
+			remaining, err = backend.RestoreIfAppliedContext(ctx, saved)
+		} else {
+			remaining, err = m.backend.RestoreIfApplied(saved)
+		}
+	} else if backend, ok := m.backend.(restoreContextBackend); ok {
+		remaining, err = backend.RestoreContext(ctx, saved)
+	} else {
+		remaining, err = m.backend.Restore(saved)
+	}
+	// An interrupted restore with no remainder must preserve the original snapshot.
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = errors.Join(err, ctxErr)
+	}
+	return remaining, err
 }
 
 func (m *Manager) saveRemaining(original, remaining json.RawMessage, restoreErr error) error {

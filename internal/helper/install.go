@@ -3,6 +3,7 @@
 package helper
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,9 +11,11 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"pipe/internal/localfile"
 	"pipe/internal/sysdns"
@@ -66,6 +69,7 @@ ExecStart=` + systemdQuote(binary) + ` helper run
 Restart=always
 RestartSec=2
 RuntimeDirectory=pipe-helper
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
@@ -89,12 +93,23 @@ type env struct {
 	svcctl  string // absolute path of launchctl or systemctl; root never searches $PATH
 	exe     func() (string, error)
 	run     func(name string, args ...string) error
+	runCtx  func(ctx context.Context, name string, args ...string) (string, int, error)
 	chown   func(f *os.File) error // makes the file root-owned
 	trusted bool
+
+	sleep         func(time.Duration)
+	processAlive  func(int) bool
+	darwinTimeout time.Duration
+	bootoutPoll   time.Duration
 }
 
-var helperDNSArmedPath = sysdns.ArmedPath
-var restoreHelperDNS = func() error { return sysdns.NewDefault().Restore() }
+const (
+	helperLockTimeout  = 15 * time.Second
+	darwinOpTimeout    = 15 * time.Second
+	defaultBootoutPoll = 100 * time.Millisecond
+)
+
+var newHelperRemoveDNS = sysdns.NewDefault
 
 // The GUI passes the running image's digest as data to an OS-owned shell.
 // Each parent is checked before creating or opening anything below it.
@@ -189,14 +204,115 @@ func realEnv() (env, error) {
 			return filepath.EvalSymlinks(exe)
 		},
 		run: func(name string, args ...string) error {
-			out, err := exec.Command(name, args...).CombinedOutput()
-			if err != nil {
-				return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-			}
-			return nil
+			_, _, err := runServiceCommand(context.Background(), name, args...)
+			return err
 		},
-		chown: func(f *os.File) error { return f.Chown(0, 0) },
+		runCtx:       runServiceCommand,
+		chown:        func(f *os.File) error { return f.Chown(0, 0) },
+		processAlive: helperProcessAlive,
 	}, nil
+}
+
+func runServiceCommand(ctx context.Context, name string, args ...string) (string, int, error) {
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	code := commandExitCode(err)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	if err != nil {
+		err = fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return string(out), code, err
+}
+
+func commandExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+func (e env) launchctl(ctx context.Context, args ...string) (string, int, error) {
+	if err := operationContextErr(ctx); err != nil {
+		return "", -1, err
+	}
+	if e.runCtx != nil {
+		return e.runCtx(ctx, e.svcctl, args...)
+	}
+	if err := e.run(e.svcctl, args...); err != nil {
+		return err.Error(), commandExitCode(err), err
+	}
+	return "", 0, nil
+}
+
+func (e env) wait(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		delay = min(delay, time.Until(deadline))
+	}
+	if delay <= 0 {
+		return context.DeadlineExceeded
+	}
+	if e.sleep != nil {
+		e.sleep(delay)
+	} else {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return operationContextErr(ctx)
+}
+
+func (e env) darwinOperationContext() (context.Context, context.CancelFunc) {
+	timeout := e.darwinTimeout
+	if timeout <= 0 {
+		timeout = darwinOpTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
+}
+
+func operationContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The last retry timer can fire before the context's deadline timer.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func opLockPath(socketPath string) string { return socketPath + ".op.lock" }
+
+func (e env) lockOperation(goos string) (*lockedFile, error) {
+	socket := e.paths.Socket
+	if socket == "" {
+		return nil, nil
+	}
+	if goos == "linux" {
+		paths, _ := PathsFor(goos)
+		if socket == paths.Socket {
+			// Older systemd units remove the socket directory at stop.
+			socket = filepath.Dir(socket)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), helperLockTimeout)
+	defer cancel()
+	lock, err := acquireFileLockCtx(ctx, opLockPath(socket))
+	if err != nil {
+		return nil, fmt.Errorf("acquire helper operation lock: %w", err)
+	}
+	return lock, nil
 }
 
 func checkUID(uid int) error {
@@ -231,6 +347,12 @@ func RemoveService() error {
 }
 
 func install(e env, goos string, uid int) error {
+	lock, err := e.lockOperation(goos)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+
 	exe, err := e.exe()
 	if err != nil {
 		return err
@@ -271,8 +393,12 @@ func install(e env, goos string, uid int) error {
 		if err := writeRoot(e, p.Service, 0o644, strings.NewReader(RenderPlist(p.Binary))); err != nil {
 			return err
 		}
-		e.run(e.svcctl, "bootout", "system/"+Label) // not loaded yet is fine
-		return e.run(e.svcctl, "bootstrap", "system", p.Service)
+		ctx, cancel := e.darwinOperationContext()
+		defer cancel()
+		if err := waitDarwinBootout(ctx, e, lock); err != nil {
+			return err
+		}
+		return bootstrapDarwin(ctx, e)
 	}
 	if err := writeRoot(e, p.Service, 0o644, strings.NewReader(RenderUnit(p.Binary))); err != nil {
 		return err
@@ -283,6 +409,141 @@ func install(e env, goos string, uid int) error {
 		}
 	}
 	return nil
+}
+
+func waitDarwinBootout(ctx context.Context, e env, lock *lockedFile) error {
+	pid, err := lock.ReadPID()
+	if err != nil {
+		return fmt.Errorf("read saved Pipe Helper PID: %w", err)
+	}
+	target := "system/" + Label
+	poll := e.bootoutPoll
+	if poll <= 0 {
+		poll = defaultBootoutPoll
+	}
+
+	// Read a conclusive state before bootout can hide the legacy helper's PID.
+	for {
+		out, code, printErr := e.launchctl(ctx, "print", target)
+		if printErr == nil {
+			reported := launchctlPID(out)
+			if reported == 0 || reported == pid {
+				break
+			}
+			if pid != 0 {
+				// Preserve the earlier fence until that process exits. Re-read
+				// the job afterward in case launchd restarted it while we waited.
+				if err := waitDarwinProcessExit(ctx, e, lock, pid, poll); err != nil {
+					return err
+				}
+				pid = 0
+				continue
+			}
+			if err := lock.WritePID(reported); err != nil {
+				return fmt.Errorf("save Pipe Helper PID %d before bootout: %w", reported, err)
+			}
+			pid = reported
+			break
+		}
+		if isLaunchctlMissingService(out, code, printErr) {
+			break
+		}
+		if err := e.wait(ctx, poll); err != nil {
+			return fmt.Errorf("read Pipe Helper launchd state before bootout: %w", errors.Join(err, printErr))
+		}
+	}
+
+	_, _, bootoutErr := e.launchctl(ctx, "bootout", target)
+	for {
+		out, code, printErr := e.launchctl(ctx, "print", target)
+		if isLaunchctlMissingService(out, code, printErr) {
+			break
+		}
+		if err := e.wait(ctx, poll); err != nil {
+			return fmt.Errorf("wait for launchd to unload Pipe Helper: %w", errors.Join(err, bootoutErr, printErr))
+		}
+	}
+
+	if pid != 0 {
+		if err := waitDarwinProcessExit(ctx, e, lock, pid, poll); err != nil {
+			return err
+		}
+	}
+	daemon, err := e.lockDaemon(ctx)
+	if err != nil {
+		return err
+	}
+	daemon.Unlock()
+	return operationContextErr(ctx)
+}
+
+func waitDarwinProcessExit(ctx context.Context, e env, lock *lockedFile, pid int, poll time.Duration) error {
+	alive := e.processAlive
+	if alive == nil {
+		alive = helperProcessAlive
+	}
+	for alive(pid) {
+		if err := e.wait(ctx, poll); err != nil {
+			return fmt.Errorf("wait for Pipe Helper process %d to exit: %w", pid, err)
+		}
+	}
+	if err := lock.ClearPID(); err != nil {
+		return fmt.Errorf("clear exited Pipe Helper PID %d: %w", pid, err)
+	}
+	return nil
+}
+
+func (e env) lockDaemon(ctx context.Context) (*lockedFile, error) {
+	if e.paths.Socket == "" {
+		return nil, operationContextErr(ctx)
+	}
+	lock, err := acquireFileLockCtx(ctx, daemonLockPath(e.paths.Socket))
+	if err != nil {
+		return nil, fmt.Errorf("wait for the Pipe Helper daemon lock: %w", err)
+	}
+	return lock, nil
+}
+
+func launchctlPID(out string) int {
+	for line := range strings.Lines(out) {
+		key, value, ok := strings.Cut(line, "=")
+		if ok && strings.TrimSpace(key) == "pid" {
+			if pid, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && pid > 0 {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+func isLaunchctlMissingService(out string, code int, err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	text := strings.ToLower(out)
+	return code == 113 || code == 3 || strings.Contains(text, "could not find service") || strings.Contains(text, "no such process")
+}
+
+func bootstrapDarwin(ctx context.Context, e env) error {
+	for delay := 200 * time.Millisecond; ; delay = min(delay*2, time.Second) {
+		out, code, err := e.launchctl(ctx, "bootstrap", "system", e.paths.Service)
+		if ctxErr := operationContextErr(ctx); ctxErr != nil {
+			return fmt.Errorf("bootstrap Pipe Helper: %w", errors.Join(ctxErr, err))
+		}
+		if !isTransientBootstrapError(out, code, err) {
+			return err
+		}
+		if waitErr := e.wait(ctx, delay); waitErr != nil {
+			return fmt.Errorf("bootstrap Pipe Helper: %w", errors.Join(waitErr, err))
+		}
+	}
+}
+
+var transientBootstrapError = regexp.MustCompile(`(?i)\b(input/output error|operation already in progress|resource busy|exit status (5|16|37))\b`)
+
+func isTransientBootstrapError(out string, code int, err error) bool {
+	return err != nil && (code == 5 || code == 16 || code == 37 ||
+		transientBootstrapError.MatchString(out) || transientBootstrapError.MatchString(err.Error()))
 }
 
 func rejectNewerHelper(path string) error {
@@ -317,17 +578,45 @@ func rejectNewerHelper(path string) error {
 }
 
 func remove(e env, goos string) error {
+	lock, err := e.lockOperation(goos)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+
 	p := e.paths
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if goos != "darwin" {
+		e.run(e.svcctl, "disable", "--now", UnitName)
+		// systemctl has its own stop timeout. Bound the lock wait separately.
+		ctx, cancel = context.WithTimeout(context.Background(), helperLockTimeout)
+	} else {
+		ctx, cancel = e.darwinOperationContext()
+	}
+	defer cancel()
 	if goos == "darwin" {
-		e.run(e.svcctl, "bootout", "system/"+Label)
-		if err := restoreHelperDNS(); err != nil {
-			return fmt.Errorf("restore system DNS before removing helper: %w", err)
-		}
-		if err := os.Remove(helperDNSArmedPath()); err != nil && !os.IsNotExist(err) {
+		if err := waitDarwinBootout(ctx, e, lock); err != nil {
 			return err
 		}
-	} else {
-		e.run(e.svcctl, "disable", "--now", UnitName)
+	}
+	daemon, err := e.lockDaemon(ctx)
+	if err != nil {
+		return err
+	}
+	defer daemon.Unlock()
+
+	if goos == "darwin" {
+		dns := newHelperRemoveDNS()
+		release, err := dns.TryAcquireOwner()
+		if err == nil {
+			defer release()
+			if err := dns.RepairContext(ctx); err != nil && !errors.Is(err, sysdns.ErrNetworkServicesPending) {
+				return fmt.Errorf("repair system DNS before removing helper: %w", err)
+			}
+		} else if !errors.Is(err, sysdns.ErrDNSOwned) {
+			return fmt.Errorf("acquire system DNS ownership before removing helper: %w", err)
+		}
 	}
 	var first error
 	for _, path := range []string{p.Service, p.Binary, p.Owner, p.Socket} {

@@ -17,8 +17,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pipe/internal/clientctl"
@@ -288,6 +291,43 @@ func TestRemoteInfoCache(t *testing.T) {
 	}
 }
 
+func TestRemoteInfoKeepsNewerSuccessfulProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		olderStarted, releaseOlder := make(chan struct{}), make(chan struct{})
+		finishOlder := sync.OnceFunc(func() { close(releaseOlder) })
+		defer finishOlder()
+		var probes atomic.Int32
+		r := relayTestRemote(t, func(_ context.Context, req Request) (any, string) {
+			if req.Method != "hello" {
+				t.Errorf("unexpected RPC %q", req.Method)
+			}
+			if probes.Add(1) == 1 {
+				close(olderStarted)
+				<-releaseOlder
+				return nil, "older hello failed"
+			}
+			return map[string]any{"version": "1.2.3", "protocol": ProtocolVersion}, ""
+		})
+		older := make(chan Info, 1)
+		go func() { older <- r.Info() }()
+		<-olderStarted
+		if !r.mu.TryLock() {
+			t.Fatal("the first hello held the Helper cache lock")
+		}
+		r.mu.Unlock()
+		if info := r.Info(); info.State != StateOK {
+			t.Fatalf("newer probe returned %+v", info)
+		}
+		finishOlder()
+		if info := <-older; info.State != StateError {
+			t.Fatalf("older probe returned %+v", info)
+		}
+		if info := r.Info(); info.State != StateOK || probes.Load() != 2 {
+			t.Fatalf("cached info = %+v after %d probes, want the newer success", info, probes.Load())
+		}
+	})
+}
+
 func TestRemoteDistinguishesSocketDialErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, state string
@@ -333,6 +373,167 @@ func TestRemoteStatusWhenDown(t *testing.T) {
 	if got := r.TestRoutes(context.Background()); got == nil || len(got) != 0 {
 		t.Fatalf("routes %v", got)
 	}
+}
+
+func TestRemoteStatusContextCancelsRPC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		r := relayTestRemote(t, func(_ context.Context, req Request) (any, string) {
+			if req.Method != "status" {
+				t.Errorf("unexpected RPC %q", req.Method)
+			}
+			close(started)
+			<-release
+			return clientctl.Status{State: clientctl.StateOn}, ""
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan clientctl.Status, 1)
+		go func() { done <- r.StatusContext(ctx) }()
+		<-started
+		cancel()
+		synctest.Wait()
+		select {
+		case st := <-done:
+			if st.State != clientctl.StateError || st.Routes == nil {
+				t.Fatalf("canceled StatusContext returned %+v", st)
+			}
+		default:
+			t.Fatal("status RPC remained blocked after cancellation")
+		}
+	})
+}
+
+func TestRemoteStartContextSkipsProbeWhenCanceled(t *testing.T) {
+	r := newRemote("test-helper", "1.2.3", nil)
+	r.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		t.Error("canceled start dialed the Helper")
+		return nil, os.ErrNotExist
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := r.StartContext(ctx, testOptions(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartContext error = %v, want cancellation", err)
+	}
+}
+
+func TestRemoteStartContextCancelsRPC(t *testing.T) {
+	for _, method := range []string{"hello", "start"} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started, release := make(chan struct{}), make(chan struct{})
+				r := relayTestRemote(t, func(_ context.Context, req Request) (any, string) {
+					if req.Method == method {
+						close(started)
+						<-release
+						return nil, "test released the pending RPC"
+					}
+					if req.Method == "hello" {
+						return map[string]any{"version": "1.2.3", "protocol": ProtocolVersion}, ""
+					}
+					t.Errorf("unexpected RPC %q", req.Method)
+					return nil, "unexpected method"
+				})
+				defer close(release)
+				defer r.stopHold()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				opts := testOptions(t)
+				done := make(chan error, 1)
+				go func() { done <- r.StartContext(ctx, opts) }()
+				synctest.Wait()
+				select {
+				case <-started:
+				default:
+					t.Fatalf("Helper did not receive the %s request", method)
+				}
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("StartContext error = %v, want cancellation", err)
+					}
+				default:
+					t.Fatalf("%s RPC remained blocked after cancellation", method)
+				}
+				r.mu.Lock()
+				holding, info := r.holdStop != nil, r.info
+				r.mu.Unlock()
+				if holding || info.State == StateError {
+					t.Fatalf("canceled StartContext left hold=%t, cached info=%+v", holding, info)
+				}
+			})
+		})
+	}
+}
+
+func TestRemoteStartCancellationWhileInfoIsProbing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		infoStarted, releaseInfo := make(chan struct{}), make(chan struct{})
+		startHello, releaseStart := make(chan struct{}), make(chan struct{})
+		finishInfo := sync.OnceFunc(func() { close(releaseInfo) })
+		defer finishInfo()
+		defer close(releaseStart)
+		r := relayTestRemote(t, func(ctx context.Context, req Request) (any, string) {
+			if req.Method != "hello" {
+				t.Errorf("unexpected RPC %q", req.Method)
+				return nil, "unexpected method"
+			}
+			if ctx.Done() == nil {
+				close(infoStarted)
+				<-releaseInfo
+				return map[string]any{"version": "1.2.2", "protocol": ProtocolVersion}, ""
+			}
+			close(startHello)
+			<-releaseStart
+			return nil, "test released start hello"
+		})
+		infoDone := make(chan Info, 1)
+		go func() { infoDone <- r.Info() }()
+		synctest.Wait()
+		select {
+		case <-infoStarted:
+		default:
+			t.Fatal("background Info did not reach hello")
+		}
+		if !r.mu.TryLock() {
+			t.Fatal("background hello held the Helper cache lock")
+		}
+		r.mu.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		opts := testOptions(t)
+		done := make(chan error, 1)
+		go func() { done <- r.StartContext(ctx, opts) }()
+		synctest.Wait()
+		select {
+		case <-startHello:
+		default:
+			t.Fatal("StartContext could not probe while Info was waiting")
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("StartContext error = %v, want cancellation", err)
+			}
+		default:
+			t.Fatal("StartContext waited for background Info after cancellation")
+		}
+		finishInfo()
+		if info := <-infoDone; info.State != StateOutdated {
+			t.Fatalf("background Info returned %+v", info)
+		}
+		r.mu.Lock()
+		cached, cachedAt := r.info, r.infoAt
+		r.mu.Unlock()
+		if cached.State != "" || !cachedAt.IsZero() {
+			t.Fatalf("invalidated probe repopulated the cache with %+v at %v", cached, cachedAt)
+		}
+	})
 }
 
 func TestRemoteSession(t *testing.T) {

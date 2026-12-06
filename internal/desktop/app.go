@@ -132,16 +132,27 @@ func Run(ctx context.Context, opts AppOptions) error {
 	defer os.Remove(instancePath)
 
 	httpServer := &http.Server{Handler: a.srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	autoCtx, cancelAuto := context.WithCancel(ctx)
+	autoConnect := a.srv.PrepareAutoConnect(autoCtx)
 	go httpServer.Serve(listener)
 
-	if err := a.srv.ConnectIfConfigured(); err != nil && opts.Logs != nil {
-		opts.Logs.Add("error", "pipe", "Couldn't connect at start: "+friendly(err))
-	}
 	if opts.Started != nil {
 		opts.Started(a)
 	}
 	if !opts.Background {
 		a.show()
+	}
+
+	autoDone := make(chan struct{})
+	if autoConnect != nil {
+		go func() {
+			defer close(autoDone)
+			if err := autoConnect(); err != nil && autoCtx.Err() == nil && !errors.Is(err, context.Canceled) && opts.Logs != nil {
+				opts.Logs.Add("error", "pipe", "Couldn't connect at start: "+friendly(err))
+			}
+		}()
+	} else {
+		close(autoDone)
 	}
 
 	// Note: a Windows GUI process is not reliably told about logoff or
@@ -152,6 +163,8 @@ func Run(ctx context.Context, opts AppOptions) error {
 		a.retryShutdown()
 	case <-a.quit:
 	}
+	cancelAuto()
+	<-autoDone
 	a.closeWindow()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
