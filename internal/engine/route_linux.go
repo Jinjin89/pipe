@@ -18,7 +18,7 @@ const (
 	linuxNexthopGroupEntrySize = 8
 )
 
-func ipv6DefaultInterfaces() (map[int]struct{}, error) {
+func ipv6DefaultInterfaces(_ string) (map[int]struct{}, error) {
 	rib, err := syscall.NetlinkRIB(unix.RTM_GETROUTE, unix.AF_INET6)
 	if err != nil {
 		return nil, err

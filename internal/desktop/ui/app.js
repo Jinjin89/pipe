@@ -171,13 +171,15 @@ function applyStatus(st) {
   if (!st) return;
   S.status = st;
   const on = st.state === 'on', busy = st.state === 'connecting', err = st.state === 'error';
+  const waiting = on && st.waitingForNetwork;
   const key = on ? 'on' : busy ? 'connecting' : err ? 'error' : 'off';
   const p = $('#power');
   p.dataset.s = key;
   const disconnect = canDisconnect(st);
   p.setAttribute('aria-label', disconnect ? 'Disconnect' : 'Connect');
   p.setAttribute('aria-pressed', String(on || !!st.guarded));
-  $('#hero-title').textContent = st.guarded ? 'Network traffic paused' : on ? 'Connected' : busy ? 'Connecting…' : err ? 'Could not connect' : 'Not connected';
+  $('#hero-title').textContent = st.guarded ? 'Network traffic paused' : waiting ? 'Waiting for network'
+    : on ? 'Connected' : busy ? 'Connecting…' : err ? 'Could not connect' : 'Not connected';
   let sub;
   if (st.guarded) sub = 'Disconnect to release TUN.';
   else if (on) {
@@ -192,7 +194,11 @@ function applyStatus(st) {
   else if (disconnect) sub = 'Disconnect to release Pipe Helper.';
   else sub = st.profile ? `${st.profile} · Tap the button to connect` : 'Tap the button to connect';
   $('#hero-sub').textContent = sub;
-  showBanner(err ? st.lastError || 'Something went wrong while connecting.' : (S.note || ''));
+  let banner = S.note || '';
+  if (err) banner = st.lastError || 'Something went wrong while connecting.';
+  else if (waiting) banner = 'Waiting for a network interface before traffic can leave this device.';
+  else if (on && st.dnsWarning) banner = st.dnsWarning;
+  showBanner(banner);
 
   const strip = $('#proxy-strip');
   strip.hidden = !on;
@@ -229,8 +235,9 @@ function applyStatus(st) {
   $('#t-down').textContent = fmtRate(d); $('#t-up').textContent = fmtRate(u);
   $('#t-total').textContent = `This session: ${fmtBytes(st.downBytes || 0)} down · ${fmtBytes(st.upBytes || 0)} up`;
   $('#side-down').textContent = fmtRate(d); $('#side-up').textContent = fmtRate(u);
-  $('#side-dot').className = 'dot ' + (on ? 'on' : busy ? 'busy' : err ? 'err' : '');
-  $('#side-state').textContent = on ? 'Connected' : busy ? 'Connecting…' : err ? 'Error' : 'Not connected';
+  $('#side-dot').className = 'dot ' + (st.guarded ? 'err' : waiting ? 'busy' : on ? 'on' : busy ? 'busy' : err ? 'err' : '');
+  $('#side-state').textContent = st.guarded ? 'Traffic paused' : waiting ? 'Waiting for network'
+    : on ? 'Connected' : busy ? 'Connecting…' : err ? 'Error' : 'Not connected';
   spark.down.push(d); spark.up.push(u);
   if (spark.down.length > 60) { spark.down.shift(); spark.up.shift(); }
   if (S.page === 'home' && document.visibilityState === 'visible') {
@@ -500,7 +507,7 @@ function renderRoutingTiles() {
     }
   });
 }
-const TYPE_LABEL = { domain: 'Domain', suffix: 'Domain suffix', keyword: 'Keyword', ip: 'IP / CIDR', app: 'App' };
+const TYPE_LABEL = { domain: 'Domain', suffix: 'Domain suffix', keyword: 'Keyword', ip: 'IP / CIDR (literal IP)', app: 'App' };
 const PLACEHOLDER = { domain: 'www.example.com', suffix: 'example.com', keyword: 'example', ip: '203.0.113.0/24', app: 'chrome.exe or Google Chrome' };
 function validateRule(type, v) {
   v = v.trim();
@@ -1267,6 +1274,7 @@ function wire() {
     b.addEventListener('click', () => startImport(t.value, t));
   }
   // rules
+  $('#r-type option[value="ip"]').textContent = TYPE_LABEL.ip;
   $('#r-type').addEventListener('change', () => { $('#r-value').placeholder = PLACEHOLDER[$('#r-type').value]; checkRuleForm(); });
   $('#r-value').addEventListener('input', checkRuleForm);
   $('#add-rule').addEventListener('submit', async (ev) => {

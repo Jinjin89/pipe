@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -296,7 +297,14 @@ func TestRelayOnNetworkChangeResetsBeforeCallback(t *testing.T) {
 	state := newRelayState(Relay{Host: "192.0.2.2", Tags: []string{"fast", "stealth"}, StealthPort: 8444, FastPort: 444})
 	instance.relay = state
 	monitor := &instance.vpn.monitor
-	state.watchNetwork(monitor)
+	state.monitorResets = true
+	callbacks := monitor.callbacks.Array()
+	if len(callbacks) != 1 {
+		t.Fatalf("registered %d Pipe monitor callbacks, want one", len(callbacks))
+	}
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
 	failRelay := func(_ context.Context, viaRelay bool) (bool, error) {
 		if viaRelay {
 			return false, errors.New("relay path failed")
@@ -330,9 +338,7 @@ func TestRelayOnNetworkChangeResetsBeforeCallback(t *testing.T) {
 	})
 	defer unregisterSecond()
 	generation := state.generation
-	for _, callback := range monitor.callbacks.Array() {
-		callback(nil, 0)
-	}
+	callbacks[0](&control.Interface{Name: "uplink", Index: 1}, 0)
 	retryAt := state.retryAt
 	state.interfaceUpdated("fast")
 	state.interfaceUpdated("stealth")

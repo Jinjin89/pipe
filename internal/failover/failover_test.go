@@ -146,27 +146,104 @@ func TestNetworkChangeAndStall(t *testing.T) {
 }
 
 func TestDialFailureStreak(t *testing.T) {
+	dialErr := errors.New("Fast dial failed")
 	var selected Tier
 	c, err := New(Options{
 		Tiers: Available(false), Select: func(tier Tier) error { selected = tier; return nil },
-		Probe: func(context.Context, Tier, bool) (bool, error) { return false, nil },
+		Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
+			if tier == Fast {
+				return false, dialErr
+			}
+			return false, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		c.ObserveFastDial(errors.New("dial"))
+		c.ObserveFastDial(dialErr)
 	}
 	c.ObserveFastDial(nil)
 	for range 2 {
-		c.ObserveFastDial(errors.New("dial"))
+		c.ObserveFastDial(dialErr)
 	}
 	if err := c.check(t.Context(), false); err != nil || selected != "" {
 		t.Fatalf("demoted on non-consecutive dial failures: %v, %v", selected, err)
 	}
-	c.ObserveFastDial(errors.New("dial"))
+	c.ObserveFastDial(dialErr)
 	if err := c.check(t.Context(), false); err != nil || selected != Stealth {
 		t.Fatalf("did not demote after three dial failures: %v, %v", selected, err)
+	}
+}
+
+func TestDialFailuresConfirmFastHealth(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		fastErr    error
+		wantActive Tier
+		wantRetire int
+	}{
+		{name: "healthy Fast", wantActive: Fast},
+		{name: "failed Fast", fastErr: errors.New("Fast probe failed"), wantActive: Stealth, wantRetire: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var fastProbes, stealthProbes atomic.Int32
+				retired := 0
+				c, err := New(Options{
+					Tiers:      Available(false),
+					Select:     func(Tier) error { return nil },
+					RetireFast: func() { retired++ },
+					Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
+						if tier == Fast {
+							fastProbes.Add(1)
+							return false, test.fastErr
+						}
+						stealthProbes.Add(1)
+						return false, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.verified = true
+				stop := startTestController(t, c)
+				failure := errors.New("Fast connection failed")
+				for range failureLimit {
+					c.ObserveFastFailure(1, failure)
+				}
+				synctest.Wait()
+				stop()
+				if fast, stealth := fastProbes.Load(), stealthProbes.Load(); fast != 1 || stealth != 1 {
+					t.Fatalf("failure check sent %d Fast and %d Stealth probes, want one each", fast, stealth)
+				}
+				if got := c.options.Tiers[c.active]; got != test.wantActive || retired != test.wantRetire || c.dialFailures.Load() != 0 {
+					t.Fatalf("active = %s, retirements = %d, remaining dial failures = %d", got, retired, c.dialFailures.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestRegularFastProbeClearsDialFailures(t *testing.T) {
+	c, err := New(Options{
+		Tiers: Available(false),
+		Select: func(tier Tier) error {
+			t.Errorf("healthy Fast switched to %s", tier)
+			return nil
+		},
+		RetireFast: func() { t.Error("retired Fast despite a healthy probe") },
+		Probe:      func(context.Context, Tier, bool) (bool, error) { return false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("Fast connection failed")
+	for range failureLimit {
+		c.ObserveFastFailure(1, failure)
+	}
+	if err := c.check(t.Context(), false); err != nil || c.active != 0 || c.dialFailures.Load() != 0 {
+		t.Fatalf("healthy Fast check = %v, active = %d, dial failures = %d", err, c.active, c.dialFailures.Load())
 	}
 }
 
@@ -326,6 +403,740 @@ func TestSilentLossDemotesWithinFifteenSeconds(t *testing.T) {
 	})
 }
 
+func TestFastDemandDemotesWithConcurrentProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const extra = 100 * time.Millisecond
+		type probeStart struct {
+			tier   Tier
+			at     time.Time
+			budget time.Duration
+		}
+		probes := make(chan probeStart, 4)
+		events := make(chan string, 4)
+		c, err := New(Options{
+			Tiers:          Available(true),
+			ExtraProbeTime: extra,
+			Select: func(tier Tier) error {
+				events <- string(tier)
+				return nil
+			},
+			RetireFast: func() { events <- "retire Fast" },
+			Probe: func(ctx context.Context, tier Tier, burst bool) (bool, error) {
+				if burst {
+					t.Error("demand check used a burst probe")
+				}
+				deadline, _ := ctx.Deadline()
+				probes <- probeStart{tier, time.Now(), time.Until(deadline)}
+				if tier == Fast {
+					<-ctx.Done()
+					return false, ctx.Err()
+				}
+				return false, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.verified = true
+		startTestController(t, c)
+		start := time.Now()
+		c.ObserveFastDemand(1)
+		time.Sleep(2*time.Second - time.Nanosecond)
+		synctest.Wait()
+		if len(probes) != 0 {
+			t.Fatal("probed before the default Fast demand timeout")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if len(probes) != 2 {
+			t.Fatalf("started %d probes, want Fast and Stealth before either timeout", len(probes))
+		}
+		var tiers []Tier
+		for range 2 {
+			probe := <-probes
+			if probe.at.Sub(start) != 2*time.Second || probe.budget != probeTimeout+extra {
+				t.Errorf("%s started after %v with %v budget", probe.tier, probe.at.Sub(start), probe.budget)
+			}
+			tiers = append(tiers, probe.tier)
+		}
+		slices.Sort(tiers)
+		if !slices.Equal(tiers, []Tier{Fast, Stealth}) || len(events) != 0 {
+			t.Fatalf("probes %v, %d switch events before Fast timed out", tiers, len(events))
+		}
+		time.Sleep(probeTimeout + extra)
+		synctest.Wait()
+		var switched []string
+		for len(events) != 0 {
+			switched = append(switched, <-events)
+		}
+		if !slices.Equal(switched, []string{string(Stealth), "retire Fast"}) || c.active != 1 {
+			t.Fatalf("switch events = %v, active tier = %s", switched, c.options.Tiers[c.active])
+		}
+		if retry := time.Until(c.tiers[0].retryAfter); retry != cooldowns[0] || len(probes) != 0 {
+			t.Fatalf("Fast cooldown = %v, extra probes = %d", retry, len(probes))
+		}
+	})
+}
+
+func TestFastDemandChecksHealthyFastOncePerEpisode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 20 * time.Millisecond
+		var fastProbes, stealthProbes atomic.Int32
+		c, err := New(Options{
+			Tiers:             Available(false),
+			FastDemandTimeout: timeout,
+			Select: func(tier Tier) error {
+				t.Errorf("healthy Fast switched to %s", tier)
+				return nil
+			},
+			RetireFast: func() { t.Error("retired healthy Fast") },
+			Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
+				if tier == Fast {
+					fastProbes.Add(1)
+				} else {
+					stealthProbes.Add(1)
+				}
+				return false, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.verified = true
+		startTestController(t, c)
+		c.ObserveFastDemand(1)
+		time.Sleep(timeout)
+		synctest.Wait()
+		if fast, stealth := fastProbes.Load(), stealthProbes.Load(); fast != 1 || stealth != 1 || c.tiers[0].healthySince.IsZero() {
+			t.Fatalf("initial check sent %d Fast and %d Stealth probes, healthy since %v", fast, stealth, c.tiers[0].healthySince)
+		}
+		for range 5 {
+			c.ObserveFastDemand(1)
+			time.Sleep(timeout)
+		}
+		synctest.Wait()
+		if fast, stealth := fastProbes.Load(), stealthProbes.Load(); fast != 1 || stealth != 1 {
+			t.Fatalf("one unprogressed episode sent %d Fast and %d Stealth probes", fast, stealth)
+		}
+
+		c.ObserveFastProgress(1)
+		c.ObserveFastDemand(1)
+		time.Sleep(timeout)
+		synctest.Wait()
+		if n := stealthProbes.Load(); n != 2 {
+			t.Fatalf("peer progress did not allow a fresh check, Stealth probes = %d", n)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if n := stealthProbes.Load(); n != 2 {
+			t.Fatalf("cooldown expired without new demand and sent %d Stealth probes", n)
+		}
+		c.ObserveFastDemand(1)
+		time.Sleep(timeout)
+		synctest.Wait()
+		if n := stealthProbes.Load(); n != 3 {
+			t.Fatalf("fresh demand after cooldown sent %d total Stealth probes, want 3", n)
+		}
+	})
+}
+
+func TestFastDemandQueuedDuringCooldown(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		progress bool
+	}{
+		{name: "one-shot demand checks at cooldown expiry"},
+		{name: "peer progress cancels queued demand", progress: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const timeout = 20 * time.Millisecond
+				var failed atomic.Bool
+				var probes atomic.Int32
+				retired := 0
+				c, err := New(Options{
+					Tiers:             Available(false),
+					FastDemandTimeout: timeout,
+					Select:            func(Tier) error { return nil },
+					RetireFast:        func() { retired++ },
+					Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
+						probes.Add(1)
+						return tier == Fast && failed.Load(), nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.verified = true
+				stop := startTestController(t, c)
+				c.ObserveFastDemand(1)
+				time.Sleep(timeout)
+				synctest.Wait()
+				due := time.Now().Add(10 * time.Second)
+				failed.Store(true)
+				time.Sleep(time.Second)
+				c.ObserveFastDemand(1)
+				c.fastMu.Lock()
+				deadline := c.demandDeadline
+				c.fastMu.Unlock()
+				if !deadline.Equal(due) {
+					t.Fatalf("queued demand deadline = %v, want %v", deadline, due)
+				}
+				if test.progress {
+					c.ObserveFastProgress(1)
+				}
+				time.Sleep(time.Until(due) - time.Nanosecond)
+				synctest.Wait()
+				if n := probes.Load(); n != 2 {
+					t.Fatalf("sent %d probes before cooldown expiry, want only the first pair", n)
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				stop()
+				if test.progress {
+					if probes.Load() != 2 || c.active != 0 || retired != 0 {
+						t.Fatal("queued demand still ran after peer progress")
+					}
+				} else if probes.Load() != 4 || c.active != 1 || retired != 1 {
+					t.Fatal("one-shot demand did not demote failed Fast at cooldown expiry")
+				}
+			})
+		})
+	}
+}
+
+func TestFastProgressDisarmsPendingDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 30 * time.Millisecond
+		var probes atomic.Int32
+		retired := 0
+		c, err := New(Options{
+			Tiers:             Available(false),
+			FastDemandTimeout: timeout,
+			Select:            func(Tier) error { return nil },
+			RetireFast:        func() { retired++ },
+			Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
+				probes.Add(1)
+				return tier == Fast, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.verified = true
+		startTestController(t, c)
+		c.ObserveFastDemand(1)
+		time.Sleep(timeout / 2)
+		c.ObserveFastProgress(1)
+		c.ObserveFastDemand(1)
+		time.Sleep(timeout / 2)
+		synctest.Wait()
+		if n := probes.Load(); n != 0 {
+			t.Fatalf("old deadline sent %d probes after peer progress", n)
+		}
+		time.Sleep(timeout / 2)
+		synctest.Wait()
+		if n := probes.Load(); n != 2 || retired != 1 || c.active != 1 {
+			t.Fatalf("fresh blackhole sent %d probes, retired Fast %d times, active = %s", n, retired, c.options.Tiers[c.active])
+		}
+	})
+}
+
+func TestFastDemandUsesOptionsClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		base := time.Unix(100, 0)
+		var elapsed atomic.Int64
+		var probes atomic.Int32
+		c, err := New(Options{
+			Tiers:             Available(false),
+			Now:               func() time.Time { return base.Add(time.Duration(elapsed.Load())) },
+			TrafficNow:        time.Now,
+			FastDemandTimeout: timeout,
+			Select:            func(Tier) error { return nil },
+			Probe: func(context.Context, Tier, bool) (bool, error) {
+				probes.Add(1)
+				return false, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.verified = true
+		stop := startTestController(t, c)
+		c.ObserveFastDemand(1)
+		time.Sleep(2 * timeout)
+		synctest.Wait()
+		if n := probes.Load(); n != 0 {
+			t.Fatalf("sent %d probes while Options.Now was unchanged", n)
+		}
+		elapsed.Store(int64(timeout))
+		wake(c.demandWake)
+		synctest.Wait()
+		stop()
+		if n := probes.Load(); n != 2 || !c.demandRetryAfter.Equal(base.Add(timeout+10*time.Second)) {
+			t.Fatalf("after advancing Options.Now, probes = %d, demand retry after = %v", n, c.demandRetryAfter)
+		}
+	})
+}
+
+func TestFastProgressAbortsDemotion(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		next     Tier
+		dialWake bool
+		newGen   bool
+	}{
+		{name: "demand check to Stealth", next: Stealth},
+		{name: "failure check to Stealth", next: Stealth, dialWake: true},
+		{name: "progress during Rescue probe", next: Rescue},
+		{name: "generation changes during check", next: Stealth, newGen: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const timeout = 20 * time.Millisecond
+				failed := errors.New("probe failed")
+				started, finish := make(chan struct{}), make(chan struct{})
+				c, err := New(Options{
+					Tiers:             Available(true),
+					FastDemandTimeout: timeout,
+					Select: func(tier Tier) error {
+						t.Errorf("stale probe selected %s", tier)
+						return nil
+					},
+					RetireFast: func() { t.Error("stale probe retired Fast") },
+					Probe: func(ctx context.Context, tier Tier, _ bool) (bool, error) {
+						if tier != test.next {
+							return false, failed
+						}
+						close(started)
+						select {
+						case <-finish:
+							return false, nil
+						case <-ctx.Done():
+							return false, ctx.Err()
+						}
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.verified = true
+				stop := startTestController(t, c)
+				if test.dialWake {
+					for range failureLimit {
+						c.ObserveFastFailure(1, failed)
+					}
+				} else {
+					c.ObserveFastDemand(1)
+					time.Sleep(timeout)
+				}
+				synctest.Wait()
+				select {
+				case <-started:
+				default:
+					t.Fatalf("check did not reach %s", test.next)
+				}
+				if test.newGen {
+					c.ObserveFastFailure(2, failed)
+				} else {
+					c.ObserveFastProgress(1)
+					c.ObserveFastFailure(1, failed)
+				}
+				close(finish)
+				synctest.Wait()
+				stop()
+				if c.active != 0 || c.pendingNetworkCheck || c.dialFailures.Load() != 1 || !c.tiers[0].retryAfter.IsZero() {
+					t.Fatalf("stale probe left active = %d, pending = %t, failures = %d, Fast cooldown = %v",
+						c.active, c.pendingNetworkCheck, c.dialFailures.Load(), c.tiers[0].retryAfter)
+				}
+			})
+		})
+	}
+}
+
+func TestFastProgressDuringSelectionSkipsRetirement(t *testing.T) {
+	var c *Controller
+	var selected []Tier
+	c, err := New(Options{
+		Tiers: Available(false),
+		Select: func(tier Tier) error {
+			selected = append(selected, tier)
+			if tier == Stealth {
+				c.ObserveFastProgress(1)
+			}
+			return nil
+		},
+		RetireFast: func() { t.Error("retired Fast after peer progress during selection") },
+		Probe:      func(_ context.Context, tier Tier, _ bool) (bool, error) { return tier == Fast, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ObserveTraffic()
+	if err := c.checkFastDemand(t.Context(), c.captureFastProbeStart()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(selected, []Tier{Stealth}) || c.active != 1 || c.minFastGen != 1 {
+		t.Fatalf("after progress during selection, selected %v, active = %d, Fast generation = %d", selected, c.active, c.minFastGen)
+	}
+}
+
+func TestFastProbeSupersededByEngineGenerationOrReset(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		reset bool
+	}{
+		{name: "engine advances without an observation"},
+		{name: "Reset invalidates before Run handles its wake", reset: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const timeout = 20 * time.Millisecond
+				var generation atomic.Uint64
+				generation.Store(1)
+				var fastProbes, stealthProbes atomic.Int32
+				finish := make(chan struct{})
+				c, err := New(Options{
+					Tiers:             Available(false),
+					FastDemandTimeout: timeout,
+					FastGeneration:    generation.Load,
+					RetireFastGeneration: func(expected uint64) bool {
+						t.Errorf("superseded probe tried to retire generation %d", expected)
+						return false
+					},
+					Select: func(tier Tier) error {
+						t.Errorf("superseded probe selected %s", tier)
+						return nil
+					},
+					Probe: func(ctx context.Context, tier Tier, _ bool) (bool, error) {
+						if tier == Fast {
+							return fastProbes.Add(1) == 1, nil
+						}
+						if stealthProbes.Add(1) == 1 {
+							select {
+							case <-finish:
+							case <-ctx.Done():
+								return false, ctx.Err()
+							}
+						}
+						return false, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.verified = true
+				stop := startTestController(t, c)
+				c.ObserveFastDemand(1)
+				time.Sleep(timeout)
+				synctest.Wait()
+				if fastProbes.Load() != 1 || stealthProbes.Load() != 1 {
+					t.Fatal("initial probe pair did not start")
+				}
+				wantProbes := int32(1)
+				if test.reset {
+					c.Reset()
+					wantProbes++
+				} else {
+					generation.Store(2)
+				}
+				close(finish)
+				synctest.Wait()
+				stop()
+				if c.active != 0 || fastProbes.Load() != wantProbes || stealthProbes.Load() != wantProbes {
+					t.Fatalf("active = %s, Fast probes = %d, Stealth probes = %d, want Fast and %d probes each",
+						c.options.Tiers[c.active], fastProbes.Load(), stealthProbes.Load(), wantProbes)
+				}
+			})
+		})
+	}
+}
+
+func TestFastCompareAndRetireUsesProbedGeneration(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		advanceAtRetire bool
+	}{
+		{name: "retire the probed generation"},
+		{name: "engine advances at retirement", advanceAtRetire: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const probedGen uint64 = 4
+			var generation atomic.Uint64
+			generation.Store(probedGen)
+			var attempts []uint64
+			retired := false
+			failed := errors.New("Fast failed")
+			var c *Controller
+			c, err := New(Options{
+				Tiers:          Available(false),
+				FastGeneration: generation.Load,
+				RetireFast:     func() { t.Error("used legacy retirement with compare-and-retire set") },
+				RetireFastGeneration: func(expected uint64) bool {
+					attempts = append(attempts, expected)
+					if test.advanceAtRetire {
+						generation.Add(1)
+					}
+					retired = generation.CompareAndSwap(expected, expected+1)
+					c.ObserveFastFailure(generation.Load(), failed)
+					return retired
+				},
+				Select: func(Tier) error { return nil },
+				Probe:  func(_ context.Context, tier Tier, _ bool) (bool, error) { return tier == Fast, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.ObserveTraffic()
+			if err := c.checkFastDemand(t.Context(), c.captureFastProbeStart()); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(attempts, []uint64{probedGen}) || retired == test.advanceAtRetire || c.active != 1 {
+				t.Fatalf("attempts = %v, retired = %t, active = %s", attempts, retired, c.options.Tiers[c.active])
+			}
+			if c.minFastGen != probedGen+1 || c.dialFailures.Load() != 1 {
+				t.Fatalf("generation floor = %d, new generation failures = %d", c.minFastGen, c.dialFailures.Load())
+			}
+		})
+	}
+}
+
+func TestStaleFastProbePreservesNewDialFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 20 * time.Millisecond
+		var fastProbes, stealthProbes atomic.Int32
+		finishOldCheck := make(chan struct{})
+		failed := errors.New("Fast failed")
+		c, err := New(Options{
+			Tiers:             Available(false),
+			FastDemandTimeout: timeout,
+			Select: func(tier Tier) error {
+				t.Errorf("stale probe selected %s", tier)
+				return nil
+			},
+			RetireFast: func() { t.Error("stale probe retired Fast") },
+			Probe: func(ctx context.Context, tier Tier, _ bool) (bool, error) {
+				if tier == Fast {
+					if fastProbes.Add(1) == 1 {
+						return false, failed
+					}
+					// Hold the new check in flight so its failure streak is observable.
+					<-ctx.Done()
+					return false, ctx.Err()
+				}
+				if stealthProbes.Add(1) == 1 {
+					select {
+					case <-finishOldCheck:
+					case <-ctx.Done():
+						return false, ctx.Err()
+					}
+				}
+				return false, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.verified = true
+		stop := startTestController(t, c)
+		c.ObserveFastDemand(1)
+		time.Sleep(timeout)
+		synctest.Wait()
+		if fastProbes.Load() != 1 || stealthProbes.Load() != 1 {
+			t.Fatal("initial probe pair did not start")
+		}
+		c.ObserveFastProgress(1)
+		for range failureLimit {
+			c.ObserveFastFailure(1, failed)
+		}
+		close(finishOldCheck)
+		synctest.Wait()
+		stop()
+		if fastProbes.Load() != 2 || stealthProbes.Load() != 2 || c.dialFailures.Load() != failureLimit {
+			t.Fatalf("Fast probes = %d, Stealth probes = %d, retained failures = %d", fastProbes.Load(), stealthProbes.Load(), c.dialFailures.Load())
+		}
+	})
+}
+
+func TestFastDemandChecksRescueAfterBothProbesFail(t *testing.T) {
+	for _, rescueHealthy := range []bool{true, false} {
+		name := "Rescue succeeds"
+		if !rescueHealthy {
+			name = "all tiers fail"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const timeout = 25 * time.Millisecond
+				tiers := Available(true)
+				var probes [3]atomic.Int32
+				var stealthRecovered atomic.Bool
+				finishStealth := make(chan struct{})
+				retired := 0
+				c, err := New(Options{
+					Tiers:             tiers,
+					FastDemandTimeout: timeout,
+					Select:            func(Tier) error { return nil },
+					RetireFast:        func() { retired++ },
+					Probe: func(ctx context.Context, tier Tier, _ bool) (bool, error) {
+						count := probes[slices.Index(tiers, tier)].Add(1)
+						if tier == Stealth && count == 1 {
+							select {
+							case <-finishStealth:
+							case <-ctx.Done():
+								return false, ctx.Err()
+							}
+						}
+						healthy := (tier == Stealth && stealthRecovered.Load()) || (tier == Rescue && rescueHealthy)
+						return !healthy, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.verified = true
+				startTestController(t, c)
+				c.ObserveFastDemand(1)
+				time.Sleep(timeout)
+				synctest.Wait()
+				if probes[0].Load() != 1 || probes[1].Load() != 1 || probes[2].Load() != 0 {
+					t.Fatal("Rescue must wait for Fast and Stealth to fail")
+				}
+				close(finishStealth)
+				synctest.Wait()
+				if probes[1].Load() != 1 || probes[2].Load() != 1 {
+					t.Fatal("fallback must check Rescue once without repeating Stealth")
+				}
+				if rescueHealthy {
+					if c.active != 2 || retired != 1 {
+						t.Fatalf("healthy Rescue selected %s and retired Fast %d times", tiers[c.active], retired)
+					}
+					return
+				}
+				if c.active != 0 || retired != 0 || !c.pendingNetworkCheck || c.failedProbes == 0 {
+					t.Fatal("the all-failed check should keep Fast and schedule another scan")
+				}
+				stealthRecovered.Store(true)
+				time.Sleep(probePeriod)
+				synctest.Wait()
+				if c.active != 1 || retired != 1 || c.pendingNetworkCheck {
+					t.Fatalf("retry selected %s, retirements = %d, pending = %t", tiers[c.active], retired, c.pendingNetworkCheck)
+				}
+			})
+		})
+	}
+}
+
+func TestRetiredFastGenerationCannotAffectPromotedFast(t *testing.T) {
+	now := time.Unix(100, 0)
+	broken := errors.New("Fast failed")
+	var selected []Tier
+	retired := 0
+	var c *Controller
+	c, err := New(Options{
+		Tiers:  Available(false),
+		Now:    func() time.Time { return now },
+		Probe:  func(context.Context, Tier, bool) (bool, error) { return false, nil },
+		Select: func(tier Tier) error { selected = append(selected, tier); return nil },
+		RetireFast: func() {
+			retired++
+			c.ObserveFastFailure(1, broken)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ObserveFastDemand(1)
+	if err := c.demote(t.Context(), 1, c.captureFastProbeStart()); err != nil || c.dialFailures.Load() != 0 {
+		t.Fatalf("demotion = %v, failures from retirement = %d", err, c.dialFailures.Load())
+	}
+	now = now.Add(cooldowns[0])
+	for range failureLimit {
+		if err := c.promote(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(selected, []Tier{Stealth, Fast}) || retired != 1 {
+		t.Fatalf("selections = %v, retirements = %d, want one retirement on demotion", selected, retired)
+	}
+	c.ObserveFastFailure(2, broken)
+	c.ObserveFastFailure(2, nil)
+	if failures := c.dialFailures.Load(); failures != 1 {
+		t.Fatalf("one new-generation error and a nil error produced %d failures", failures)
+	}
+	lastTraffic := c.lastTraffic.Load()
+	now = now.Add(time.Second)
+	c.ObserveFastProgress(1)
+	c.ObserveFastFailure(1, broken)
+	c.ObserveFastDemand(1)
+	if c.dialFailures.Load() != 1 || c.lastTraffic.Load() != lastTraffic || !c.demandDeadline.IsZero() {
+		t.Fatal("a retired generation changed the current failure streak, traffic time, or demand deadline")
+	}
+	c.ObserveFastProgress(2)
+	if c.dialFailures.Load() != 0 || c.lastTraffic.Load() == lastTraffic {
+		t.Fatal("progress on the promoted generation did not clear failures and record traffic")
+	}
+}
+
+func TestFailedDemotionKeepsFastGeneration(t *testing.T) {
+	selectErr := errors.New("could not select Stealth")
+	c, err := New(Options{
+		Tiers:      Available(false),
+		Probe:      func(context.Context, Tier, bool) (bool, error) { return false, nil },
+		Select:     func(Tier) error { return selectErr },
+		RetireFast: func() { t.Error("retired Fast after Select failed") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ObserveFastDemand(1)
+	if err := c.demote(t.Context(), 1, c.captureFastProbeStart()); !errors.Is(err, selectErr) || c.active != 0 {
+		t.Fatalf("demotion returned %v, active tier %s", err, c.options.Tiers[c.active])
+	}
+	c.ObserveFastFailure(1, errors.New("Fast failed"))
+	if n := c.dialFailures.Load(); n != 1 {
+		t.Fatalf("failed demotion retired the active generation, failures = %d", n)
+	}
+}
+
+func TestFastDemandSendsNoIdleOrManualProbes(t *testing.T) {
+	for _, manual := range []Tier{Auto, Fast} {
+		t.Run(string(manual), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var sleepOffset atomic.Int64
+				c, err := New(Options{
+					Tiers:      Available(false),
+					Manual:     manual,
+					TrafficNow: func() time.Time { return time.Now().Add(time.Duration(sleepOffset.Load())) },
+					Select:     func(Tier) error { return nil },
+					RetireFast: func() { t.Error("retired Fast during idle or manual operation") },
+					Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
+						t.Errorf("sent a %s probe during idle or manual operation", tier)
+						return false, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.verified = true
+				startTestController(t, c)
+				c.ObserveFastProgress(1)
+				c.ObserveFastDemand(1)
+				synctest.Wait()
+				if manual == Auto {
+					// Expire traffic while the demand timer is still armed.
+					sleepOffset.Store(int64(recentTrafficWindow))
+				}
+				time.Sleep(2 * recentTrafficWindow)
+				synctest.Wait()
+				if manual == Auto && !c.demandDeadline.IsZero() {
+					t.Fatal("expired traffic left an unresolved demand episode")
+				}
+			})
+		})
+	}
+}
+
 func TestSustainedHealthResetsBackoffAndBurstDeadline(t *testing.T) {
 	now := time.Unix(100, 0)
 	c, err := New(Options{
@@ -460,9 +1271,11 @@ func TestNetworkChangeRetriesAllTiers(t *testing.T) {
 				var recovered atomic.Bool
 				var probes atomic.Int32
 				var selected []Tier
+				retired := 0
 				c, err := New(Options{
-					Tiers:  tiers,
-					Select: func(tier Tier) error { selected = append(selected, tier); return nil },
+					Tiers:      tiers,
+					Select:     func(tier Tier) error { selected = append(selected, tier); return nil },
+					RetireFast: func() { retired++ },
 					Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
 						probes.Add(1)
 						if recovered.Load() && slices.Contains(tc.recovered, tier) {
@@ -525,6 +1338,13 @@ func TestNetworkChangeRetriesAllTiers(t *testing.T) {
 				}
 				if !slices.Equal(selected, wantSelected) {
 					t.Fatalf("selected %v, want %v", selected, wantSelected)
+				}
+				wantRetired := 0
+				if tc.active == Fast && tc.want != Fast {
+					wantRetired = 1
+				}
+				if retired != wantRetired {
+					t.Fatalf("network scan retired Fast %d times, want %d", retired, wantRetired)
 				}
 				if c.pendingNetworkCheck || !c.verified || c.failedProbes != 0 || c.dialFailures.Load() != 0 {
 					t.Fatalf("after recovery, verified = %t, pending = %t, probe failures = %d, dial failures = %d",
@@ -715,8 +1535,61 @@ func TestCancelDuringTierScan(t *testing.T) {
 	})
 }
 
+func TestFastProgressCompletesTierScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const generation uint64 = 8
+		var fastProbes, stealthProbes atomic.Int32
+		finishScan := make(chan struct{})
+		c, err := New(Options{
+			Tiers:          Available(false),
+			FastGeneration: func() uint64 { return generation },
+			Select: func(tier Tier) error {
+				t.Errorf("network scan selected %s after Fast peer progress", tier)
+				return nil
+			},
+			RetireFast: func() { t.Error("network scan retired Fast after peer progress") },
+			Probe: func(ctx context.Context, tier Tier, _ bool) (bool, error) {
+				if tier == Fast {
+					fastProbes.Add(1)
+					return true, nil
+				}
+				stealthProbes.Add(1)
+				select {
+				case <-finishScan:
+					return false, nil
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.verified = true
+		stop := startTestController(t, c)
+		c.ObserveTraffic()
+		synctest.Wait()
+		c.Reset()
+		synctest.Wait()
+		if fastProbes.Load() != 1 || stealthProbes.Load() != 1 {
+			t.Fatal("network scan did not start both probes")
+		}
+		c.ObserveFastProgress(generation)
+		close(finishScan)
+		synctest.Wait()
+		time.Sleep(3 * probePeriod)
+		synctest.Wait()
+		stop()
+		if fastProbes.Load() != 1 || stealthProbes.Load() != 1 || c.pendingNetworkCheck || !c.verified || c.failedProbes != 0 || c.active != 0 {
+			t.Fatalf("after progress, Fast probes = %d, Stealth probes = %d, pending = %t, verified = %t, failures = %d, active = %s",
+				fastProbes.Load(), stealthProbes.Load(), c.pendingNetworkCheck, c.verified, c.failedProbes, c.options.Tiers[c.active])
+		}
+	})
+}
+
 func TestTierScanPreservesNewDialFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		failedDial := errors.New("fast dial failed during scan")
 		finishScan := make(chan struct{})
 		selected := make(chan Tier, 1)
 		var fastProbes, stealthProbes atomic.Int32
@@ -725,7 +1598,9 @@ func TestTierScanPreservesNewDialFailures(t *testing.T) {
 			Select: func(tier Tier) error { selected <- tier; return nil },
 			Probe: func(ctx context.Context, tier Tier, _ bool) (bool, error) {
 				if tier == Fast {
-					fastProbes.Add(1)
+					if fastProbes.Add(1) > 1 {
+						return false, failedDial
+					}
 				} else if stealthProbes.Add(1) == 1 {
 					select {
 					case <-finishScan:
@@ -749,7 +1624,6 @@ func TestTierScanPreservesNewDialFailures(t *testing.T) {
 			t.Fatalf("scan sent %d Fast probes and %d Stealth probes, want one each", fast, stealth)
 		}
 
-		failedDial := errors.New("fast dial failed during scan")
 		for range failureLimit {
 			c.ObserveFastDial(failedDial)
 		}
@@ -763,8 +1637,8 @@ func TestTierScanPreservesNewDialFailures(t *testing.T) {
 		default:
 			t.Fatal("dial failures during the scan did not trigger immediate demotion")
 		}
-		if n := stealthProbes.Load(); n != 2 {
-			t.Fatalf("Stealth received %d probes, want a scan probe and a demotion probe", n)
+		if fast, stealth := fastProbes.Load(), stealthProbes.Load(); fast != 2 || stealth != 2 {
+			t.Fatalf("scan and confirmation sent %d Fast probes and %d Stealth probes, want two each", fast, stealth)
 		}
 	})
 }
@@ -773,14 +1647,19 @@ func TestTierScanReplaysDialFailuresBetweenRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		offline := errors.New("network unavailable")
 		var recovered atomic.Bool
-		var probes atomic.Int32
+		var fastProbes, stealthProbes atomic.Int32
 		selected := make(chan Tier, 1)
 		c, err := New(Options{
 			Tiers:  Available(false),
 			Select: func(tier Tier) error { selected <- tier; return nil },
-			Probe: func(context.Context, Tier, bool) (bool, error) {
-				probes.Add(1)
-				if recovered.Load() {
+			Probe: func(_ context.Context, tier Tier, _ bool) (bool, error) {
+				var count int32
+				if tier == Fast {
+					count = fastProbes.Add(1)
+				} else {
+					count = stealthProbes.Add(1)
+				}
+				if recovered.Load() && (tier == Stealth || count == 2) {
 					return false, nil
 				}
 				return false, offline
@@ -795,7 +1674,7 @@ func TestTierScanReplaysDialFailuresBetweenRetries(t *testing.T) {
 		synctest.Wait()
 		c.Reset()
 		synctest.Wait()
-		if n := probes.Load(); n != 2 {
+		if n := fastProbes.Load() + stealthProbes.Load(); n != 2 {
 			t.Fatalf("initial scan sent %d probes, want two", n)
 		}
 
@@ -803,7 +1682,7 @@ func TestTierScanReplaysDialFailuresBetweenRetries(t *testing.T) {
 			c.ObserveFastDial(offline)
 		}
 		synctest.Wait()
-		if n := probes.Load(); n != 2 || len(c.dialWake) != 0 {
+		if n := fastProbes.Load() + stealthProbes.Load(); n != 2 || len(c.dialWake) != 0 {
 			t.Fatalf("before the retry, probes = %d, queued dial wakes = %d", n, len(c.dialWake))
 		}
 
@@ -818,8 +1697,8 @@ func TestTierScanReplaysDialFailuresBetweenRetries(t *testing.T) {
 		default:
 			t.Fatal("dial failures between scans did not trigger demotion on the first retry")
 		}
-		if n := probes.Load(); n != 5 {
-			t.Fatalf("after two scans and one demotion probe, total probes = %d, want five", n)
+		if fast, stealth := fastProbes.Load(), stealthProbes.Load(); fast != 3 || stealth != 3 {
+			t.Fatalf("two scans and one confirmation sent %d Fast probes and %d Stealth probes, want three each", fast, stealth)
 		}
 	})
 }

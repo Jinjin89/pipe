@@ -120,7 +120,7 @@ func TestRelayEngineWiring(t *testing.T) {
 					t.Errorf("unexpected direct lookup options %+v", directQuery)
 				}
 			}
-			if instance.box.Network().InterfaceMonitor() != nil && instance.relay.stopMonitor == nil {
+			if instance.box.Network().InterfaceMonitor() != nil && !instance.relay.monitorResets {
 				t.Error("relay did not register its reset callback with the desktop monitor")
 			}
 		})
@@ -271,7 +271,7 @@ func checkStealthRelay(t *testing.T, network string, wantVia bool) {
 	decoded := option.Options{Outbounds: []option.Outbound{{Type: C.TypeVLESS, Tag: "stealth", Options: &opts}}}
 	state.configure(&decoded)
 	registry := outbound.NewRegistry()
-	registerOutbounds(registry, Options{}, state)
+	registerOutbounds(registry, Options{}, state, func() bool { return true })
 	outbound.Register(registry, relayTCPType, state.newTCPOutbound)
 	if len(decoded.Outbounds) != 2 {
 		t.Fatal("missing physical relay detour")

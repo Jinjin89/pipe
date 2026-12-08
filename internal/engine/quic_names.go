@@ -44,16 +44,12 @@ func listenFastPacket(
 	ctx context.Context,
 	destination M.Socksaddr,
 	listen func(context.Context, M.Socksaddr) (net.PacketConn, error),
-	report func(context.Context, error),
 ) (net.PacketConn, error) {
 	requested, err := requestedPacketName(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
 	conn, err := listen(ctx, requested)
-	if report != nil {
-		report(ctx, err)
-	}
 	if err != nil || requested == destination {
 		return conn, err
 	}
@@ -76,6 +72,8 @@ type fastNamedPacketConn struct {
 var _ net.PacketConn = (*fastNamedPacketConn)(nil)
 var _ N.NetPacketConn = (*fastNamedPacketConn)(nil)
 
+func (c *fastNamedPacketConn) Upstream() any { return c.PacketConn }
+
 func (c *fastNamedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	if err == nil && M.SocksaddrFromNet(addr) == c.name {
@@ -97,6 +95,27 @@ func (c *fastNamedPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error
 		destination = c.original
 	}
 	return destination, err
+}
+
+func (c *fastNamedPacketConn) CreateReadWaiter() (N.PacketReadWaiter, bool) {
+	waiter, ok := bufio.CreatePacketReadWaiter(c.packets)
+	if !ok {
+		return nil, false
+	}
+	return &fastNamedPacketReadWaiter{PacketReadWaiter: waiter, conn: c}, true
+}
+
+type fastNamedPacketReadWaiter struct {
+	N.PacketReadWaiter
+	conn *fastNamedPacketConn
+}
+
+func (w *fastNamedPacketReadWaiter) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
+	buffer, address, err := w.PacketReadWaiter.WaitReadPacket()
+	if err == nil && address == w.conn.name {
+		address = w.conn.original
+	}
+	return buffer, address, err
 }
 
 func (c *fastNamedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {

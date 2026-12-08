@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -337,6 +338,7 @@ func TestVPNLifecycleWithFakePlatform(t *testing.T) {
 		if inbound["stack"] != "gvisor" || inbound["mtu"] != 9000 || len(inbound["address"].([]string)) != 1 {
 			t.Fatal("unexpected Android TUN options")
 		}
+		synctest.Wait() // Let the initial probe run before changing tiers.
 		if err := b.setTier("fast"); err != nil || len(instances) != 1 || !slices.Equal(instance.selected, []string{"fast"}) {
 			t.Fatalf("tier switch did not reuse the engine: %v", err)
 		}
@@ -396,6 +398,70 @@ func TestVPNLifecycleWithFakePlatform(t *testing.T) {
 			t.Fatal("platform did not receive stopped status")
 		}
 	})
+}
+
+func TestVPNStartupProbeCanceledOnTierSwitch(t *testing.T) {
+	for _, preference := range []string{"fast", "auto"} {
+		t.Run(preference, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				raw, _ := sampleProfile(t)
+				platform := &fakePlatform{statuses: make(chan string, 8)}
+				started, canceled := make(chan struct{}), make(chan error, 1)
+				instance := &fakeEngine{onProbe: func(ctx context.Context, tier string) error {
+					if tier != "fast" {
+						return nil
+					}
+					select {
+					case <-started:
+						return errors.New("Fast is unavailable")
+					default:
+						close(started)
+						<-ctx.Done()
+						canceled <- ctx.Err()
+						return ctx.Err()
+					}
+				}}
+				const generation = 4
+				instance.fastGeneration.Store(generation)
+				b := bridge{newEngine: func(_ context.Context, opts engine.Options) (clientEngine, error) {
+					instance.options = opts
+					return instance, nil
+				}}
+				defer b.stop()
+				if err := b.start(raw, `{"tier":"`+preference+`"}`, platform); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				select {
+				case <-started:
+				default:
+					t.Fatal("Fast startup probe did not start")
+				}
+				wantGeneration := uint64(generation)
+				if preference == "auto" {
+					wantGeneration++
+					instance.options.ObserveTraffic()
+				} else if err := b.setTier("stealth"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if status := testStatus(t, b.statusJSON()); !status.Running || status.Tier != "stealth" || b.active.engine != instance {
+					t.Fatalf("tier switch status = %+v", status)
+				}
+				if got := instance.FastGeneration(); got != wantGeneration {
+					t.Fatalf("Fast generation after tier switch = %d, want %d", got, wantGeneration)
+				}
+				select {
+				case err := <-canceled:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("startup probe returned %v, want context.Canceled", err)
+					}
+				default:
+					t.Fatal("the tier switch left the Fast startup probe running")
+				}
+			})
+		})
+	}
 }
 
 func TestVPNReplacesTunnelBeforeClosingPreviousEngine(t *testing.T) {
@@ -572,21 +638,24 @@ func (p *fakePlatform) NetworkState() string {
 func (p *fakePlatform) OnStatus(json string) { p.statuses <- json }
 
 type fakeEngine struct {
-	options       engine.Options
-	probed        chan string
-	selected      []string
-	resets        int
-	refreshes     int
-	offline       bool
-	closed        bool
-	onStart       func() error
-	onEstablished func() error
-	onClose       func()
-	onReleaseTun  func()
-	blockProbe    bool
+	options        engine.Options
+	fastGeneration atomic.Uint64
+	probed         chan string
+	selected       []string
+	resets         int
+	refreshes      int
+	offline        bool
+	closed         bool
+	onStart        func() error
+	onEstablished  func() error
+	onClose        func()
+	onReleaseTun   func()
+	onProbe        func(context.Context, string) error
+	blockProbe     bool
 }
 
 func (e *fakeEngine) Start() error {
+	e.fastGeneration.CompareAndSwap(0, 1)
 	if e.onStart != nil {
 		if err := e.onStart(); err != nil {
 			return err
@@ -617,8 +686,12 @@ func (e *fakeEngine) Close() error {
 	return nil
 }
 func (e *fakeEngine) SelectTier(tier string) error { e.selected = append(e.selected, tier); return nil }
-func (e *fakeEngine) RelayState(string) string     { return "" }
-func (e *fakeEngine) VPNOnline() bool              { return !e.offline }
+func (e *fakeEngine) FastGeneration() uint64       { return e.fastGeneration.Load() }
+func (e *fakeEngine) RetireFastGeneration(expected uint64) bool {
+	return e.fastGeneration.CompareAndSwap(expected, expected+1)
+}
+func (e *fakeEngine) RelayState(string) string { return "" }
+func (e *fakeEngine) VPNOnline() bool          { return !e.offline }
 func (e *fakeEngine) RefreshVPNNetwork(reset bool) (bool, error) {
 	e.refreshes++
 	if reset && !e.offline {
@@ -626,9 +699,12 @@ func (e *fakeEngine) RefreshVPNNetwork(reset bool) (bool, error) {
 	}
 	return !e.offline, nil
 }
-func (e *fakeEngine) Probe(_ context.Context, tier string, _ bool) (bool, error) {
+func (e *fakeEngine) Probe(ctx context.Context, tier string, _ bool) (bool, error) {
 	if e.probed != nil {
 		e.probed <- tier
+	}
+	if e.onProbe != nil {
+		return false, e.onProbe(ctx, tier)
 	}
 	return false, nil
 }

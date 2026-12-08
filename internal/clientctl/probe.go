@@ -48,9 +48,14 @@ type probeEngine interface {
 // TestProfile measures each available tier with a fresh engine and looks up
 // the exit country through one successful tier while the engine is open.
 func TestProfile(ctx context.Context, options ProbeOptions) ProfileTestResult {
-	return testProfile(ctx, options, engine.NetworkIPv6, func(ctx context.Context, opts engine.Options) (probeEngine, error) {
+	networkIPv6 := profileIPv6Check(options.Interface, engine.NetworkIPv6ForInterface)
+	return testProfile(ctx, options, networkIPv6, func(ctx context.Context, opts engine.Options) (probeEngine, error) {
 		return engine.New(ctx, opts)
 	}, lookupExitCountry)
+}
+
+func profileIPv6Check(iface string, check func(string) bool) func() bool {
+	return func() bool { return check(iface) }
 }
 
 func testProfile(ctx context.Context, options ProbeOptions, networkIPv6 func() bool, newEngine func(context.Context, engine.Options) (probeEngine, error), lookupCountry func(context.Context, string) string) ProfileTestResult {
@@ -65,6 +70,10 @@ func testProfile(ctx context.Context, options ProbeOptions, networkIPv6 func() b
 	})
 	if err != nil {
 		return ProfileTestResult{Error: "Could not configure the profile test."}
+	}
+	compiled.IPv6Allowed = ipv6
+	if options.Interface != "" {
+		compiled.NetworkIPv6Check = func(string) bool { return networkIPv6() }
 	}
 	if ctx.Err() != nil {
 		return interruptedProfileTest()

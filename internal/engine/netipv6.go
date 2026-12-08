@@ -15,15 +15,19 @@ var (
 	pipeTunIPv6 = netip.MustParsePrefix("fdfe:dcba:9876::/126")
 )
 
-// NetworkIPv6 reports whether an interface outside Pipe's TUN has an IPv6
-// default route and a global or unique local IPv6 address. It falls back to a
-// public address check when the route table is unavailable. It sends nothing.
+// NetworkIPv6 reports whether a non-Pipe interface has public IPv6 egress.
 func NetworkIPv6() bool {
-	routes, err := ipv6DefaultInterfaces()
-	return networkIPv6(routes, err, net.Interfaces, (*net.Interface).Addrs)
+	return NetworkIPv6ForInterface("")
 }
 
-func networkIPv6(routes map[int]struct{}, routeErr error, listInterfaces func() ([]net.Interface, error), listAddrs func(*net.Interface) ([]net.Addr, error)) bool {
+// NetworkIPv6ForInterface checks the route and public address on the named
+// interface. An empty name checks all eligible interfaces. It sends nothing.
+func NetworkIPv6ForInterface(ifaceName string) bool {
+	routes, err := ipv6DefaultInterfaces(ifaceName)
+	return networkIPv6(ifaceName, routes, err, net.Interfaces, (*net.Interface).Addrs)
+}
+
+func networkIPv6(ifaceName string, routes map[int]struct{}, routeErr error, listInterfaces func() ([]net.Interface, error), listAddrs func(*net.Interface) ([]net.Addr, error)) bool {
 	fallback := routeErr != nil
 	if !fallback && len(routes) == 0 {
 		return false
@@ -33,19 +37,22 @@ func networkIPv6(routes map[int]struct{}, routeErr error, listInterfaces func() 
 		return false
 	}
 	for _, iface := range interfaces {
+		if ifaceName != "" && iface.Name != ifaceName {
+			continue
+		}
 		_, routed := routes[iface.Index]
 		if (!fallback && !routed) || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		addresses, err := listAddrs(&iface)
-		if err == nil && interfaceHasIPv6(addresses, fallback) {
+		if err == nil && interfaceHasIPv6(addresses) {
 			return true
 		}
 	}
 	return false
 }
 
-func interfaceHasIPv6(addresses []net.Addr, fallback bool) bool {
+func interfaceHasIPv6(addresses []net.Addr) bool {
 	usable := false
 	for _, address := range addresses {
 		prefix, ok := address.(*net.IPNet)
@@ -53,22 +60,16 @@ func interfaceHasIPv6(addresses []net.Addr, fallback bool) bool {
 			continue
 		}
 		ip, _ := netip.AddrFromSlice(prefix.IP)
-		if fallback {
-			if publicIPv6(ip) {
-				return true
-			}
-			continue
-		}
 		if pipeTunIPv4.Contains(ip.Unmap()) || pipeTunIPv6.Contains(ip) {
 			return false
 		}
-		usable = usable || unicastIPv6(ip) && (globalIPv6.Contains(ip) || ip.IsPrivate())
+		usable = usable || publicIPv6(ip)
 	}
 	return usable
 }
 
 func publicIPv6(ip netip.Addr) bool {
-	return unicastIPv6(ip) && !ip.IsPrivate()
+	return globalIPv6.Contains(ip) && unicastIPv6(ip)
 }
 
 func unicastIPv6(ip netip.Addr) bool {

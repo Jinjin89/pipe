@@ -31,9 +31,10 @@ const (
 	StateOn         = "on"
 	StateError      = "error"
 
-	probeTimeout       = 8 * time.Second
-	IPv6WatchInterval  = 10 * time.Second
-	wakeSleepThreshold = 5 * time.Second
+	probeTimeout        = 8 * time.Second
+	selfDNSChangeWindow = 3 * time.Second
+	IPv6WatchInterval   = 10 * time.Second
+	wakeSleepThreshold  = 5 * time.Second
 )
 
 var errGuardedPaused = errors.New("Network traffic is paused while Pipe restores the TUN connection. Reconnect or disconnect first.")
@@ -85,29 +86,31 @@ type RouteLatency struct {
 }
 
 type Status struct {
-	State           string                  `json:"state"`             // off|connecting|on|error
-	Guarded         bool                    `json:"guarded,omitempty"` // the drop-only TUN device holds capture
-	Profile         string                  `json:"profile"`
-	Server          string                  `json:"server"` // host only
-	Relay           string                  `json:"relay"`
-	RelayState      string                  `json:"relayState"`
-	Mode            string                  `json:"mode"`
-	TierPreference  string                  `json:"tierPreference"`
-	Tier            string                  `json:"tier"` // active route: fast|stealth|rescue|direct|""
-	RescueAvailable bool                    `json:"rescueAvailable"`
-	IPv6Available   *bool                   `json:"ipv6Available"` // the network has IPv6; null when off
-	TUNIPv6         bool                    `json:"tunIPv6"`       // the active TUN has IPv6 capture configured
-	LatencyMs       *int64                  `json:"latencyMs"`     // null until measured
-	Routes          map[string]RouteLatency `json:"routes"`
-	Listen          string                  `json:"listen"`
-	UpBytes         int64                   `json:"upBytes"`
-	DownBytes       int64                   `json:"downBytes"`
-	UpRate          int64                   `json:"upBytesPerSecond"`
-	DownRate        int64                   `json:"downBytesPerSecond"`
-	ProxyUpRate     int64                   `json:"proxyUpBytesPerSecond"`
-	ProxyDownRate   int64                   `json:"proxyDownBytesPerSecond"`
-	ConnectedSince  *time.Time              `json:"connectedSince"`
-	LastError       string                  `json:"lastError"`
+	State             string                  `json:"state"`             // off|connecting|on|error
+	Guarded           bool                    `json:"guarded,omitempty"` // the drop-only TUN device holds capture
+	Profile           string                  `json:"profile"`
+	Server            string                  `json:"server"` // host only
+	Relay             string                  `json:"relay"`
+	RelayState        string                  `json:"relayState"`
+	Mode              string                  `json:"mode"`
+	TierPreference    string                  `json:"tierPreference"`
+	Tier              string                  `json:"tier"` // active route: fast|stealth|rescue|direct|""
+	RescueAvailable   bool                    `json:"rescueAvailable"`
+	IPv6Available     *bool                   `json:"ipv6Available"` // the network has IPv6; null when off
+	TUNIPv6           bool                    `json:"tunIPv6"`       // the active TUN has IPv6 capture configured
+	LatencyMs         *int64                  `json:"latencyMs"`     // null until measured
+	Routes            map[string]RouteLatency `json:"routes"`
+	Listen            string                  `json:"listen"`
+	UpBytes           int64                   `json:"upBytes"`
+	DownBytes         int64                   `json:"downBytes"`
+	UpRate            int64                   `json:"upBytesPerSecond"`
+	DownRate          int64                   `json:"downBytesPerSecond"`
+	ProxyUpRate       int64                   `json:"proxyUpBytesPerSecond"`
+	ProxyDownRate     int64                   `json:"proxyDownBytesPerSecond"`
+	ConnectedSince    *time.Time              `json:"connectedSince"`
+	LastError         string                  `json:"lastError"`
+	DNSWarning        string                  `json:"dnsWarning,omitempty"`
+	WaitingForNetwork bool                    `json:"waitingForNetwork,omitempty"`
 }
 
 // engineAPI is the part of engine.Instance the controller uses.
@@ -116,7 +119,12 @@ type engineAPI interface {
 	SelectTier(string) error
 	RelayState(tag string) string
 	DefaultInterface() string
-	OnNetworkChange(reset func()) func()
+	FastGeneration() uint64
+	RetireFastGeneration(uint64) bool
+	LiveIPv6() bool
+	RefreshLiveIPv6() bool
+	SuppressSelfDNSChange(time.Duration)
+	OnNetworkEvent(func(engine.NetworkEvent)) func()
 	ResetNetworkForSleep(slept time.Duration) bool
 }
 
@@ -138,6 +146,8 @@ type Controller struct {
 
 	initialDNSRetrySchedule []time.Duration
 	dnsReconcileRetryDelay  time.Duration
+	dnsReconcileBackoff     [2]time.Duration
+	dnsVerifyEvery          time.Duration
 	// The guard is held across a TUN rebuild and can outlive both engines.
 	startTUNGuard        func() (io.Closer, error)
 	tunGuard             io.Closer
@@ -152,20 +162,9 @@ type Controller struct {
 	retryCancel context.CancelFunc
 	retryGen    uint64
 	// networkIPv6 reports whether the network offers IPv6 (engine.NetworkIPv6).
-	networkIPv6        func() bool
-	ipv6Seen           int8          // last logged network state: 0 unknown, 1 yes, -1 no
-	ipv6Every          time.Duration // how often a session re-checks networkIPv6
-	ipv6LossConfirm    time.Duration
-	ipv6GainStability  time.Duration
-	ipv6Timer          *time.Timer
-	ipv6PendingSession *session
-	ipv6PendingTarget  bool
-	ipv6Gen            uint64
-
-	// Guard preflight state for the last failed IPv6 target, protected by mu.
-	ipv6PreflightFailed    bool
-	ipv6PreflightExhausted bool
-	ipv6PreflightTarget    bool
+	networkIPv6 func() bool
+	ipv6Seen    int8          // last logged network state: 0 unknown, 1 yes, -1 no
+	ipv6Every   time.Duration // how often a session refreshes IPv6 status
 
 	trafficNow           func() time.Time
 	newSleepDetector     func() sleepDetector
@@ -176,13 +175,10 @@ type Controller struct {
 	strandedRebuildArmed bool // a start, wake or route observation armed recovery
 	strandedRebuildUsed  bool // the current opportunity was consumed
 
-	// Stranded uplink and IPv6 rebuilds share the preflight retry budget under mu.
+	// Guard preflight retries for stranded uplink recovery are protected by mu.
 	strandedPreflightRetrySchedule []time.Duration
-	strandedPreflightRetries       int // failed preflights in the current opportunity
+	strandedPreflightRetries       int
 	strandedPreflightRetryAt       time.Time
-	preflightFailureEpoch          atomic.Uint64 // sampled by watchWake before route lookups
-	strandedPreflightFailed        bool          // a guard preflight failed during IPv4 stranding
-	strandedPreflightFailedHint    atomic.Bool   // mirrors strandedPreflightFailed for watchWake
 
 	// fakeIP lives as long as the controller: apps keep fake IPs after a
 	// rebuild or a stop, so an address must never point at a new name.
@@ -215,12 +211,12 @@ func NewWithSettings(settings Settings) *Controller {
 			return engine.New(ctx, options)
 		},
 		dnsReconcileRetryDelay: 3 * time.Second,
+		dnsReconcileBackoff:    [2]time.Duration{10 * time.Second, 30 * time.Second},
+		dnsVerifyEvery:         30 * time.Second,
 		startTUNGuard:          startTUNGuard,
 		guardedRetrySchedule:   []time.Duration{15 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second},
 		networkIPv6:            engine.NetworkIPv6,
 		ipv6Every:              IPv6WatchInterval,
-		ipv6LossConfirm:        8 * time.Second,
-		ipv6GainStability:      3 * time.Second,
 		trafficNow:             engine.NewSleepInclusiveClock(),
 		newSleepDetector:       func() sleepDetector { return engine.NewSleepDetector(wakeSleepThreshold) },
 		wakeEvery:              2 * time.Second,
@@ -257,19 +253,20 @@ func (c *Controller) notifyStopped() {
 }
 
 type session struct {
-	opts       Options // immutable; the live tier is in tier
-	relayHost  string
-	netIPv6    atomic.Bool  // last network IPv6 state applied to the session
-	tier       atomic.Value // failover.Tier
-	life       sync.Mutex
-	closing    bool
-	work       sync.WaitGroup // in-flight operations that use the engine
-	closeOnce  sync.Once
-	closeErr   error
-	engine     engineAPI
-	ctx        context.Context
-	cancel     context.CancelFunc
-	dnsChanges chan struct{}
+	opts        Options // immutable; the live tier is in tier
+	relayHost   string
+	netIPv6     atomic.Bool  // last observed network IPv6 state
+	tier        atomic.Value // failover.Tier
+	life        sync.Mutex
+	closing     bool
+	probeCancel context.CancelFunc // guarded by life
+	work        sync.WaitGroup     // in-flight operations that use the engine
+	closeOnce   sync.Once
+	closeErr    error
+	engine      engineAPI
+	ctx         context.Context
+	cancel      context.CancelFunc
+	dnsChanges  chan struct{}
 
 	up, down           atomic.Int64
 	proxyUp, proxyDown atomic.Int64
@@ -332,6 +329,16 @@ func (c *Controller) DefaultInterface() string {
 		return ""
 	}
 	return c.owner.engine.DefaultInterface()
+}
+
+// SuppressSelfDNSChange suppresses DNS notifications from a local DNS write.
+// Readiness may call this while the lifecycle lock is held.
+func (c *Controller) SuppressSelfDNSChange(d time.Duration) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.owner != nil {
+		c.owner.engine.SuppressSelfDNSChange(d)
+	}
 }
 
 func (c *Controller) update(s *session, fn func(*Status)) {
@@ -478,7 +485,7 @@ func (c *Controller) launch(startCtx context.Context, opts Options, since *time.
 		return err
 	}
 	detector := c.prepareSession(opts)
-	s, stopCancel, err := c.buildForContext(startCtx, opts, c.checkIPv6(), c.landDNSServers)
+	s, stopCancel, err := c.buildForContext(startCtx, opts, c.landDNSServers)
 	if err == nil {
 		if err = c.startError(startCtx, startGen); err == nil {
 			err = c.startSession(s)
@@ -496,9 +503,10 @@ func (c *Controller) launch(startCtx context.Context, opts Options, since *time.
 		return c.fail(opts, err)
 	}
 	if err = c.startError(startCtx, startGen); err == nil && ready != nil {
-		err = ready()
+		checkReady := func() error { return s.checkDNSReady(ready) }
+		err = checkReady()
 		if retryDNS && isTransientInitialDNSError(err) {
-			err = c.retryInitialDNS(startCtx, ready, err, startGen)
+			err = c.retryInitialDNS(startCtx, checkReady, err, startGen)
 		}
 	}
 	// Detach the engine from the request context before publishing the session.
@@ -529,6 +537,15 @@ func (c *Controller) startError(ctx context.Context, gen uint64) error {
 
 func isTransientInitialDNSError(err error) bool {
 	return errors.Is(err, sysdns.ErrNoNetworkServices) || errors.Is(err, sysdns.ErrServicesChanged)
+}
+
+func (s *session) checkDNSReady(ready func() error) error {
+	s.engine.SuppressSelfDNSChange(selfDNSChangeWindow)
+	err := ready()
+	if err == nil {
+		s.engine.SuppressSelfDNSChange(selfDNSChangeWindow)
+	}
+	return err
 }
 
 func (c *Controller) retryInitialDNS(startCtx context.Context, ready func() error, err error, gen uint64) error {
@@ -606,6 +623,8 @@ func (c *Controller) prepareSession(opts Options) sleepDetector {
 		c.status.Listen = ""
 	}
 	c.status.LatencyMs, c.status.LastError = nil, ""
+	c.status.DNSWarning = ""
+	c.status.WaitingForNetwork = false
 	c.status.Routes = map[string]RouteLatency{}
 	c.stateMu.Unlock()
 	if c.newSleepDetector != nil {
@@ -626,6 +645,9 @@ func (c *Controller) commitSession(s *session, detector sleepDetector, since *ti
 	c.guardedRecovery = nil
 	s.up.Store(up)
 	s.down.Store(down)
+	netIPv6 := c.observeNetworkIPv6(s)
+	s.netIPv6.Store(netIPv6)
+	c.recordIPv6Seen(netIPv6)
 	c.current = s
 	c.stateMu.Lock()
 	c.owner = s
@@ -634,11 +656,17 @@ func (c *Controller) commitSession(s *session, detector sleepDetector, since *ti
 	tier := displayedTier(s.opts)
 	c.status.Tier = tier
 	c.status.ConnectedSince = since
-	netIPv6 := s.netIPv6.Load()
 	c.status.IPv6Available = &netIPv6
 	c.status.TUNIPv6 = s.opts.TUN
+	c.status.WaitingForNetwork = s.opts.TUN && s.engine.DefaultInterface() == ""
+	if c.status.WaitingForNetwork {
+		c.event(logring.Info, "Waiting for network interface before traffic can leave this device.")
+	}
 	c.stateMu.Unlock()
 	c.reportTier(previousTier, tier)
+	if probe && !c.settings.SkipConnectProbe {
+		c.startConnectProbe(s, tier)
+	}
 	c.resumeAuto(s)
 	s.reportDone = make(chan struct{})
 	go c.report(s, up, down)
@@ -649,21 +677,14 @@ func (c *Controller) commitSession(s *session, detector sleepDetector, since *ti
 	if s.dnsChanges != nil {
 		go c.watchDNSChanges(s)
 	}
-	if probe && !c.settings.SkipConnectProbe && s.begin() {
-		go func() {
-			defer s.work.Done()
-			c.connectProbe(s)
-		}()
-	}
 }
 
 // buildForContext constructs an engine without starting it. Both TUN address
 // families are configured so newly acquired IPv6 stays captured.
 // The returned stop function detaches the session from the startup attempt.
-func (c *Controller) buildForContext(attemptCtx context.Context, opts Options, netIPv6 bool, lanDNS func() []netip.AddrPort) (*session, func() bool, error) {
-	useIPv6 := opts.IPv6 && netIPv6
+func (c *Controller) buildForContext(attemptCtx context.Context, opts Options, lanDNS func() []netip.AddrPort) (*session, func() bool, error) {
 	client := config.ClientOptions{
-		Preferences: config.Preferences{Mode: opts.Mode, IPv6: useIPv6, Rules: opts.Rules, TUN: opts.TUN},
+		Preferences: config.Preferences{Mode: opts.Mode, IPv6: opts.IPv6, Rules: opts.Rules, TUN: opts.TUN},
 		Relay:       opts.Relay,
 		Listen:      opts.Listen, Tier: opts.Tier, LogLevel: opts.LogLevel, SystemProxy: opts.SystemProxy,
 		TUNListen: !opts.TUNOnly, TUNIPv6: opts.TUN,
@@ -691,8 +712,8 @@ func (c *Controller) buildForContext(attemptCtx context.Context, opts Options, n
 	if opts.TUN {
 		s.dnsChanges = make(chan struct{}, 1)
 	}
-	s.netIPv6.Store(netIPv6)
 	s.tier.Store(opts.Tier)
+	compiled.IPv6Allowed = opts.IPv6
 	compiled.FakeIP = c.fakeIP
 	compiled.LogWriter = c.settings.Logs.Writer()
 	if c.settings.EngineLogOutput != nil {
@@ -711,9 +732,19 @@ func (c *Controller) buildForContext(attemptCtx context.Context, opts Options, n
 			ctl.ObserveTraffic()
 		}
 	}
-	compiled.ObserveFastDial = func(err error) {
+	compiled.ObserveFastDemand = func(gen uint64) {
 		if ctl := s.controller.Load(); ctl != nil {
-			ctl.ObserveFastDial(err)
+			ctl.ObserveFastDemand(gen)
+		}
+	}
+	compiled.ObserveFastProgress = func(gen uint64) {
+		if ctl := s.controller.Load(); ctl != nil {
+			ctl.ObserveFastProgress(gen)
+		}
+	}
+	compiled.ObserveFastFailure = func(gen uint64, err error) {
+		if ctl := s.controller.Load(); ctl != nil {
+			ctl.ObserveFastFailure(gen, err)
 		}
 	}
 	compiled.ObserveFastStall = func() {
@@ -741,25 +772,32 @@ func (c *Controller) startSession(s *session) error {
 	if err := s.engine.Start(); err != nil {
 		return fmt.Errorf("start client engine: %w", err)
 	}
-	s.unregister = s.engine.OnNetworkChange(func() {
-		if ctl := s.controller.Load(); ctl != nil {
-			ctl.Reset()
+	s.unregister = s.engine.OnNetworkEvent(func(ev engine.NetworkEvent) {
+		if ev.InterfaceChanged {
+			c.update(s, func(st *Status) {
+				waiting := s.opts.TUN && s.engine.DefaultInterface() == ""
+				if st.WaitingForNetwork && !waiting {
+					c.event(logring.Info, "Network interface is available again.")
+				}
+				st.WaitingForNetwork = waiting
+			})
+			if ctl := s.controller.Load(); ctl != nil {
+				ctl.Reset()
+			}
+			go c.followIPv6(s)
 		}
-		// A return to the session's IPv6 state can cancel a pending rebuild.
-		go func() {
-			c.followIPv6(s)
+		if ev.InterfaceChanged || ev.DNSOnly {
 			s.requestDNSReconcile()
-		}()
+		}
 	})
 	return nil
 }
 
-// checkIPv6 reports whether the network has IPv6 and logs when that changes.
-// Callers hold c.mu.
-func (c *Controller) checkIPv6() bool {
-	has := c.networkIPv6()
-	c.recordIPv6Seen(has)
-	return has
+func (c *Controller) observeNetworkIPv6(s *session) bool {
+	if s.opts.IPv6 {
+		return s.engine.RefreshLiveIPv6()
+	}
+	return c.networkIPv6()
 }
 
 // recordIPv6Seen logs network IPv6 transitions. Callers hold c.mu.
@@ -778,9 +816,7 @@ func (c *Controller) recordIPv6Seen(has bool) {
 	}
 }
 
-// watchIPv6 re-checks the network every ipv6Every until s closes. Network
-// callbacks follow the default interface only, so IPv6 can appear unnoticed
-// on another one; the check reads local state and sends nothing.
+// watchIPv6 periodically refreshes status from local network state.
 func (c *Controller) watchIPv6(s *session) {
 	every := c.ipv6Every
 	if every <= 0 {
@@ -798,114 +834,17 @@ func (c *Controller) watchIPv6(s *session) {
 	}
 }
 
-// followIPv6 reconciles a network change with the live session. A return to
-// the session's current network state cancels any pending rebuild.
+// followIPv6 reports availability without changing the live engine.
 func (c *Controller) followIPv6(s *session) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.current != s {
 		return
 	}
-	now := c.observeNetworkIPv6(s)
-	if now == s.netIPv6.Load() {
-		c.cancelPendingIPv6()
-		return
-	}
-	if !s.opts.IPv6 {
-		c.recordIPv6Seen(now)
-		s.netIPv6.Store(now)
-		c.update(s, func(st *Status) { st.IPv6Available = new(now) })
-		c.cancelPendingIPv6()
-		return
-	}
-	if s.opts.TUN {
-		c.reconcileTUNIPv6(s, now, c.ipv6Debounce(now))
-		return
-	}
-	_ = c.rebuildForNetworkChange(s)
-}
-
-// observeNetworkIPv6 reconciles preflight state with the observed IPv6 target
-// and engine uplink.
-func (c *Controller) observeNetworkIPv6(s *session) bool {
-	target := c.networkIPv6()
-	if c.ipv6PreflightFailed && (target == s.netIPv6.Load() || target != c.ipv6PreflightTarget) {
-		if s.engine.DefaultInterface() == "" && c.hostHasIPv4Default != nil && c.hostHasIPv4Default() {
-			// The IPv4 outage still owns the shared deadline and retry count.
-			c.setStrandedPreflightFailedLocked(true)
-			c.cancelPendingIPv6()
-			c.ipv6PreflightFailed, c.ipv6PreflightTarget = false, false
-			c.ipv6PreflightExhausted = c.preflightRetriesExhausted()
-		} else {
-			c.resetPreflightRetries()
-		}
-	} else {
-		c.resetPreflightIfUplinkRecovered(s)
-	}
-	return target
-}
-
-func (c *Controller) ipv6Debounce(target bool) time.Duration {
-	if target {
-		return c.ipv6GainStability
-	}
-	return c.ipv6LossConfirm
-}
-
-func (c *Controller) reconcileTUNIPv6(s *session, target bool, delay time.Duration) {
-	if c.ipv6PreflightExhausted || c.preflightRetriesExhausted() {
-		c.ipv6PreflightExhausted = true
-		c.cancelPendingIPv6()
-		return
-	}
-	if c.strandedPreflightRetries > 0 {
-		delay = max(delay, time.Until(c.strandedPreflightRetryAt))
-	}
-	if delay > 0 {
-		c.scheduleIPv6(s, target, delay)
-		return
-	}
-	c.cancelPendingIPv6()
-	if err := c.rebuildForNetworkChange(s); err != nil && c.current == s {
-		c.ipv6PreflightFailed, c.ipv6PreflightTarget = true, target
-		if s.engine.DefaultInterface() == "" && c.hostHasIPv4Default != nil && c.hostHasIPv4Default() {
-			c.setStrandedPreflightFailedLocked(true)
-		}
-		c.ipv6PreflightExhausted = !c.schedulePreflightRetry()
-		if !c.ipv6PreflightExhausted {
-			c.scheduleIPv6(s, target, max(c.ipv6Debounce(target), time.Until(c.strandedPreflightRetryAt)))
-		}
-	}
-}
-
-func (c *Controller) scheduleIPv6(s *session, target bool, delay time.Duration) {
-	if c.ipv6PendingSession == s && c.ipv6PendingTarget == target {
-		return
-	}
-	c.cancelPendingIPv6()
-	c.ipv6Gen++
-	gen := c.ipv6Gen
-	c.ipv6PendingSession, c.ipv6PendingTarget = s, target
-	c.ipv6Timer = time.AfterFunc(delay, func() { c.applyPendingIPv6(s, target, gen) })
-}
-
-func (c *Controller) cancelPendingIPv6() {
-	if c.ipv6Timer != nil {
-		c.ipv6Timer.Stop()
-		c.ipv6Timer, c.ipv6PendingSession = nil, nil
-		c.ipv6Gen++
-	}
-}
-
-func (c *Controller) applyPendingIPv6(s *session, target bool, gen uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if gen != c.ipv6Gen || c.current != s {
-		return
-	}
-	c.cancelPendingIPv6()
-	if c.observeNetworkIPv6(s) == target && target != s.netIPv6.Load() {
-		c.reconcileTUNIPv6(s, target, 0)
+	has := c.observeNetworkIPv6(s)
+	if s.netIPv6.Swap(has) != has {
+		c.recordIPv6Seen(has)
+		c.update(s, func(st *Status) { st.IPv6Available = new(has) })
 	}
 }
 
@@ -925,45 +864,77 @@ func (s *session) requestDNSReconcile() {
 	}
 }
 
-// watchDNSChanges runs one reconciliation at a time and retains one pending
-// notification so a route change during a DNS update is checked again.
+// watchDNSChanges serializes event-driven refreshes, periodic verification, and
+// retries. A new event can refresh DNS before the retry deadline.
 func (c *Controller) watchDNSChanges(s *session) {
+	var verify *time.Ticker
+	if c.dnsVerifyEvery > 0 {
+		verify = time.NewTicker(c.dnsVerifyEvery)
+		defer verify.Stop()
+	}
+	var retryTimer *time.Timer
+	var retry <-chan time.Time
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+	step := 0
 	for {
+		var verifyTick <-chan time.Time
+		if verify != nil && retry == nil {
+			verifyTick = verify.C
+		}
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.dnsChanges:
-			c.reconcileDNS(s)
+		case <-retry:
+		case <-verifyTick:
 		}
+		if retry != nil {
+			retryTimer.Stop()
+			retry = nil
+		}
+		if err := c.reconcileDNS(s); err == nil {
+			if verify != nil && step > 0 {
+				verify.Reset(c.dnsVerifyEvery)
+			}
+			step = 0
+			continue
+		}
+		delay := c.dnsReconcileBackoff[step]
+		step = min(step+1, len(c.dnsReconcileBackoff)-1)
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(delay)
+		} else {
+			retryTimer.Reset(delay)
+		}
+		retry = retryTimer.C
 	}
 }
 
-func (c *Controller) reconcileDNS(s *session) {
+func (c *Controller) reconcileDNS(s *session) error {
 	c.mu.Lock()
 	if c.current != s || !s.opts.TUN || c.ready == nil {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	ready := c.ready
 	c.mu.Unlock()
 	err := c.tryReconcileDNS(s, ready)
 	if err == nil {
-		return
+		c.update(s, func(st *Status) { st.DNSWarning = "" })
+		return nil
 	}
-
-	// The session work slot has been released, so closeCurrent can wait for work.
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.current != s || !s.opts.TUN || s.ctx.Err() != nil {
-		return
+	if s.ctx.Err() != nil {
+		return nil
 	}
-	if guardErr := c.protectReplacement(); guardErr != nil {
-		c.event(logring.Warn, "%s", guardErr)
-		return
-	}
-	recovery := c.recoverySnapshot(s, c.ready)
-	c.closeCurrent()
-	_ = c.failedRebuild(err, nil, recovery)
+	c.update(s, func(st *Status) {
+		st.DNSWarning = "System DNS could not be refreshed. Pipe is retrying."
+		c.event(logring.Warn, "System DNS could not be refreshed after network change; keeping TUN active and retrying: %s", err)
+	})
+	return err
 }
 
 func (c *Controller) tryReconcileDNS(s *session, ready func() error) error {
@@ -985,7 +956,7 @@ func (c *Controller) tryReconcileDNS(s *session, ready func() error) error {
 		if s.ctx.Err() != nil {
 			return nil
 		}
-		err = ready()
+		err = s.checkDNSReady(ready)
 		if err == nil || s.ctx.Err() != nil {
 			return nil
 		}
@@ -1009,8 +980,7 @@ func (c *Controller) watchWake(s *session, detector sleepDetector) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	var routeStableAt time.Time
-	var sawHealthyUplink, sawHostOffline bool
-	var notStrandedEpoch uint64
+	var rearmOnStranding bool
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -1024,35 +994,21 @@ func (c *Controller) watchWake(s *session, detector sleepDetector) {
 		if woke {
 			routeStableAt = time.Time{}
 			eligible = true
-			sawHealthyUplink, sawHostOffline = false, false
+			rearmOnStranding = false
 			c.handleWake(s, slept)
 		}
 		if c.hostHasIPv4Default == nil {
 			continue
 		}
-		epoch := c.preflightFailureEpoch.Load()
-		if !s.hasNoDefaultInterface() {
-			if c.strandedPreflightFailedHint.Load() {
-				c.mu.Lock()
-				c.resetPreflightIfUplinkRecovered(s)
-				c.mu.Unlock()
-			}
-			sawHealthyUplink = true
-			notStrandedEpoch = epoch
+		if !s.hasNoDefaultInterface() || !c.hostHasIPv4Default() {
+			rearmOnStranding = true
 			routeStableAt = time.Time{}
 			continue
 		}
-		epoch = c.preflightFailureEpoch.Load()
-		if !c.hostHasIPv4Default() {
-			sawHostOffline = true
-			notStrandedEpoch = epoch
-			routeStableAt = time.Time{}
-			continue
-		}
-		if sawHealthyUplink || sawHostOffline {
-			c.armStrandedRebuild(s, &notStrandedEpoch)
+		if rearmOnStranding {
+			c.armStrandedRebuild(s)
 			eligible = true
-			sawHealthyUplink, sawHostOffline = false, false
+			rearmOnStranding = false
 		}
 		if !eligible {
 			continue
@@ -1072,7 +1028,7 @@ func (c *Controller) watchWake(s *session, detector sleepDetector) {
 }
 
 func (c *Controller) handleWake(s *session, slept time.Duration) {
-	c.armStrandedRebuild(s, nil)
+	c.armStrandedRebuild(s)
 	c.event(logring.Info, "System woke after %s; refreshing network connections", slept.Round(time.Second))
 	if delay := c.wakeResetDelay; delay > 0 {
 		timer := time.NewTimer(delay)
@@ -1111,59 +1067,17 @@ func (s *session) hasNoDefaultInterface() bool {
 	return s.engine.DefaultInterface() == ""
 }
 
-// armStrandedRebuild preserves preflight failures recorded since the last
-// healthy or offline route observation. A wake supplies no observation and
-// refreshes the budget.
-func (c *Controller) armStrandedRebuild(s *session, notStrandedEpoch *uint64) {
+func (c *Controller) armStrandedRebuild(s *session) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.current == s {
 		c.strandedRebuildArmed, c.strandedRebuildUsed = true, false
-		if notStrandedEpoch == nil || *notStrandedEpoch >= c.preflightFailureEpoch.Load() {
-			c.resetPreflightRetries()
-		}
-	}
-}
-
-// Preflight retry state is accessed with mu held. Each failure either reserves
-// the next delay or exhausts the budget after the final retry fails.
-func (c *Controller) schedulePreflightRetry() bool {
-	c.preflightFailureEpoch.Add(1)
-	failure := c.strandedPreflightRetries
-	if failure >= len(c.strandedPreflightRetrySchedule) {
-		c.strandedPreflightRetries = len(c.strandedPreflightRetrySchedule) + 1
-		c.strandedPreflightRetryAt = time.Time{}
-		return false
-	}
-	c.strandedPreflightRetries++
-	c.strandedPreflightRetryAt = time.Now().Add(c.strandedPreflightRetrySchedule[failure])
-	return true
-}
-
-func (c *Controller) preflightRetriesExhausted() bool {
-	return c.strandedPreflightRetries > len(c.strandedPreflightRetrySchedule)
-}
-
-// resetPreflightIfUplinkRecovered rechecks the live session under mu and
-// preserves the budget of a failed IPv6 target.
-func (c *Controller) resetPreflightIfUplinkRecovered(s *session) {
-	if c.current == s && c.strandedPreflightFailed && !c.ipv6PreflightFailed && s.engine.DefaultInterface() != "" {
 		c.resetPreflightRetries()
 	}
 }
 
-func (c *Controller) setStrandedPreflightFailedLocked(failed bool) {
-	c.strandedPreflightFailed = failed
-	c.strandedPreflightFailedHint.Store(failed)
-}
-
 func (c *Controller) resetPreflightRetries() {
-	if c.ipv6PreflightFailed {
-		c.cancelPendingIPv6()
-	}
-	c.ipv6PreflightFailed, c.ipv6PreflightExhausted, c.ipv6PreflightTarget = false, false, false
 	c.strandedPreflightRetries, c.strandedPreflightRetryAt = 0, time.Time{}
-	c.setStrandedPreflightFailedLocked(false)
 }
 
 // rebuildIfStranded reports whether the opportunity was used or deferred by
@@ -1174,11 +1088,11 @@ func (c *Controller) rebuildIfStranded(s *session) (used, deferred bool) {
 	if c.current != s || !c.strandedRebuildArmed || c.strandedRebuildUsed {
 		return true, false
 	}
-	if c.preflightRetriesExhausted() || time.Now().Before(c.strandedPreflightRetryAt) {
+	if time.Now().Before(c.strandedPreflightRetryAt) {
 		return false, true
 	}
 	if s.engine.DefaultInterface() != "" {
-		c.resetPreflightIfUplinkRecovered(s)
+		c.resetPreflightRetries()
 		return false, false
 	}
 	if c.hostHasIPv4Default == nil || !c.hostHasIPv4Default() {
@@ -1187,16 +1101,18 @@ func (c *Controller) rebuildIfStranded(s *session) (used, deferred bool) {
 	}
 	// The native monitor can recover while the host route check is running.
 	if s.engine.DefaultInterface() != "" {
-		c.resetPreflightIfUplinkRecovered(s)
+		c.resetPreflightRetries()
 		return false, false
 	}
 	c.strandedRebuildUsed = true
 	c.strandedPreflightRetryAt = time.Time{}
 	c.event(logring.Info, "Host IPv4 default route is available. Rebuilding session to recover the missing uplink.")
 	if err := c.rebuildForNetworkChange(s); err != nil && c.current == s {
-		c.setStrandedPreflightFailedLocked(true)
 		c.event(logring.Warn, "Stranded uplink rebuild preflight failed (%s)", err)
-		if c.schedulePreflightRetry() {
+		if c.strandedPreflightRetries < len(c.strandedPreflightRetrySchedule) {
+			delay := c.strandedPreflightRetrySchedule[c.strandedPreflightRetries]
+			c.strandedPreflightRetries++
+			c.strandedPreflightRetryAt = time.Now().Add(delay)
 			c.strandedRebuildUsed = false
 			return false, true
 		}
@@ -1226,7 +1142,6 @@ func (s *session) close() error {
 
 // closeCurrent stops the running session without touching the status.
 func (c *Controller) closeCurrent() {
-	c.cancelPendingIPv6()
 	if s := c.current; s != nil {
 		c.current = nil
 		c.stateMu.Lock()
@@ -1283,7 +1198,6 @@ func (c *Controller) Stop() error {
 	c.cancelActiveRetry()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cancelPendingIPv6()
 	c.cancelGuardedRetry()
 	c.strandedRebuildArmed, c.strandedRebuildUsed = false, false
 	c.resetPreflightRetries()
@@ -1292,6 +1206,8 @@ func (c *Controller) Stop() error {
 	if c.current == nil {
 		c.stateMu.Lock()
 		c.status.State, c.status.LastError = StateOff, ""
+		c.status.DNSWarning = ""
+		c.status.WaitingForNetwork = false
 		c.status.Relay = ""
 		c.status.TUNIPv6 = false
 		c.stateMu.Unlock()
@@ -1308,6 +1224,8 @@ func (c *Controller) Stop() error {
 	c.owner = nil
 	up, down := s.up.Load(), s.down.Load()
 	c.status.State, c.status.Tier, c.status.LastError = StateOff, "", ""
+	c.status.DNSWarning = ""
+	c.status.WaitingForNetwork = false
 	c.status.Relay = ""
 	c.status.UpBytes, c.status.DownBytes = up, down
 	c.status.UpRate, c.status.DownRate = 0, 0
@@ -1386,6 +1304,9 @@ func (c *Controller) setTier(s *session, tier failover.Tier) error {
 	previous := c.activeTier()
 	s.tier.Store(tier)
 	c.update(s, func(st *Status) {
+		if st.Tier != selected {
+			s.cancelConnectProbe()
+		}
 		st.TierPreference = string(tier)
 		st.Tier = selected
 		st.LastError = ""
@@ -1455,7 +1376,7 @@ func (c *Controller) ApplyWithReady(opts Options, ready func() error) error {
 	} else {
 		err = c.setTier(s, opts.Tier)
 		if err == nil && ready != nil {
-			err = ready()
+			err = s.checkDNSReady(ready)
 		}
 	}
 	if err == nil && ready != nil {
@@ -1653,7 +1574,7 @@ func (c *Controller) runGuardedRetry(attempt int, gen uint64) {
 	}
 	c.guardedRetryTimer = nil
 	c.event(logring.Info, "Retrying TUN connection (%d/%d)...", attempt+1, len(c.guardedRetrySchedule))
-	netIPv6, lanDNS := c.checkIPv6(), c.landDNSServers
+	lanDNS := c.landDNSServers
 	detector := c.prepareSession(recovery.opts)
 	attemptCtx, attemptCancel := context.WithCancel(context.Background())
 	defer attemptCancel()
@@ -1662,7 +1583,7 @@ func (c *Controller) runGuardedRetry(attempt int, gen uint64) {
 	c.retryMu.Unlock()
 	c.mu.Unlock()
 
-	s, stopCancel, err := c.buildForContext(attemptCtx, recovery.opts, netIPv6, lanDNS)
+	s, stopCancel, err := c.buildForContext(attemptCtx, recovery.opts, lanDNS)
 	c.mu.Lock()
 	if !c.canRetry(gen) || attemptCtx.Err() != nil {
 		c.mu.Unlock()
@@ -1676,6 +1597,9 @@ func (c *Controller) runGuardedRetry(attempt int, gen uint64) {
 	}
 	if err == nil {
 		c.retrying = s
+		if recovery.ready != nil {
+			s.engine.SuppressSelfDNSChange(selfDNSChangeWindow)
+		}
 		c.mu.Unlock()
 		if recovery.ready != nil && attemptCtx.Err() == nil && s.ctx.Err() == nil {
 			err = recovery.ready()
@@ -1690,6 +1614,9 @@ func (c *Controller) runGuardedRetry(attempt int, gen uint64) {
 			c.mu.Unlock()
 			_ = s.close()
 			return
+		}
+		if err == nil && recovery.ready != nil {
+			s.engine.SuppressSelfDNSChange(selfDNSChangeWindow)
 		}
 		c.retrying = nil
 	}
@@ -1720,9 +1647,11 @@ func (c *Controller) enableAuto(s *session) error {
 		extraProbeTime = engine.RelayFallbackDelay
 	}
 	ctl, err := failover.New(failover.Options{
-		Tiers:          failover.Available(s.opts.Profile.CDN != ""),
-		TrafficNow:     c.trafficNow,
-		ExtraProbeTime: extraProbeTime,
+		Tiers:                failover.Available(s.opts.Profile.CDN != ""),
+		TrafficNow:           c.trafficNow,
+		ExtraProbeTime:       extraProbeTime,
+		FastGeneration:       s.engine.FastGeneration,
+		RetireFastGeneration: s.engine.RetireFastGeneration,
 		Probe: func(ctx context.Context, tier failover.Tier, burst bool) (bool, error) {
 			stalled, latency, via, err := s.engine.ProbeLatency(ctx, string(tier), burst)
 			if !burst {
@@ -1749,6 +1678,9 @@ func (c *Controller) switched(s *session, tier string) {
 	var from string
 	c.update(s, func(st *Status) {
 		from = st.Tier
+		if from != tier {
+			s.cancelConnectProbe()
+		}
 		st.Tier = tier
 		st.LatencyMs = latencyFor(st.Routes, tier)
 	})
@@ -1804,8 +1736,37 @@ func (s *session) pauseAuto() {
 	}
 }
 
-// connectProbe measures the active route once after connecting.
-func (c *Controller) connectProbe(s *session) {
+// startConnectProbe registers cancellation before automatic failover starts.
+func (c *Controller) startConnectProbe(s *session, tier string) {
+	if !s.begin() {
+		return
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.life.Lock()
+	s.probeCancel = cancel
+	s.life.Unlock()
+	go func() {
+		defer s.work.Done()
+		defer s.cancelConnectProbe()
+		c.connectProbe(ctx, s, tier)
+	}()
+}
+
+func (s *session) cancelConnectProbe() {
+	s.life.Lock()
+	defer s.life.Unlock()
+	if s.probeCancel != nil {
+		s.probeCancel()
+		s.probeCancel = nil
+	}
+}
+
+// connectProbe measures the initial route once and reports the result while
+// that route is still active.
+func (c *Controller) connectProbe(ctx context.Context, s *session, tier string) {
+	if ctx.Err() != nil {
+		return
+	}
 	name := s.opts.Profile.Name
 	if name == "" {
 		name = "server"
@@ -1814,20 +1775,25 @@ func (c *Controller) connectProbe(s *session) {
 		c.event(logring.Info, "Connected (direct mode, no route in use)")
 		return
 	}
-	tier := displayedTier(s.current())
-	ctx, cancel := context.WithTimeout(s.ctx, probeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	stalled, latency, via, err := s.engine.ProbeLatency(ctx, tier, false)
-	if s.ctx.Err() != nil {
-		return
-	}
-	entry := routeLatency(latency, err == nil && !stalled, via)
-	c.recordRoute(s, tier, entry)
-	if entry.OK {
-		c.event(logring.Info, "Connected to %s via %s (%d ms)", name, routeName(tier), entry.Ms)
-		return
-	}
-	c.event(logring.Info, "Connected to %s via %s (no reply from the server yet)", name, routeName(tier))
+	stalled, latency, via, err := s.engine.ProbeLatency(probeCtx, tier, false)
+	entry := routeLatency(latency, err == nil && !stalled && probeCtx.Err() == nil, via)
+	c.update(s, func(st *Status) {
+		if ctx.Err() != nil || st.Tier != tier {
+			return
+		}
+		st.Routes[tier] = entry
+		st.LatencyMs = latencyFor(st.Routes, tier)
+		if entry.OK {
+			c.event(logring.Info, "Connected to %s via %s (%d ms)", name, routeName(tier), entry.Ms)
+			return
+		}
+		c.event(logring.Info, "Connected to %s via %s (no reply from the server yet)", name, routeName(tier))
+		if ctl := s.controller.Load(); tier == string(failover.Fast) && ctl != nil {
+			ctl.SuspectFastStall()
+		}
+	})
 }
 
 // TestRoutes probes each available route once and records the result in the

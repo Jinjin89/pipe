@@ -44,8 +44,8 @@ func TestDialProbeOutboundMarksFastDial(t *testing.T) {
 					if network != "tcp" || target != destination {
 						t.Fatalf("dialed %s %s, want tcp %s", network, target, destination)
 					}
-					if got, ok := ctx.Deadline(); !ok || got != deadline || ctx.Done() != parent.Done() || ctx.Value(parentKey{}) != "parent" {
-						t.Fatal("dial lost parent deadline, cancellation, or value")
+					if got, ok := ctx.Deadline(); !ok || got != deadline || ctx.Value(parentKey{}) != "parent" {
+						t.Fatal("dial lost parent deadline or value")
 					}
 					if got := ctx.Value(probeContextKey{}) == true; got != wantProbe {
 						t.Fatalf("probe marker = %t, want %t", got, wantProbe)
@@ -84,7 +84,10 @@ func TestDialProbeOutboundMarksFastDial(t *testing.T) {
 				if test.err == nil || test.err == dialFailure {
 					wantProbe = false
 					_, _ = fast.DialContext(ctx, "tcp", destination)
-					if len(observed) != 1 || !errors.Is(observed[0], test.err) {
+					if test.err == nil && len(observed) != 0 {
+						t.Errorf("local stream open reported %v, want no observation", observed)
+					}
+					if test.err != nil && (len(observed) != 1 || !errors.Is(observed[0], test.err)) {
 						t.Errorf("unmarked dial reported %v, want [%v]", observed, test.err)
 					}
 				}

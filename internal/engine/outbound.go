@@ -19,16 +19,21 @@ import (
 	boxdialer "github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/direct"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 var (
-	errNamedOnce          = errors.New("dialed once by name")
-	errPrivateDestination = errors.New("restricted server destination")
-	errQUICDisabled       = errors.New("UDP port 443 is disabled on this tier")
-	nat64WellKnownPrefix  = netip.MustParsePrefix("64:ff9b::/96")
-	blockedNetworks       = [...]netip.Prefix{
+	errNamedOnce             = errors.New("dialed once by name")
+	errPrivateDestination    = errors.New("restricted server destination")
+	errQUICDisabled          = errors.New("UDP port 443 is disabled on this tier")
+	errDirectIPv6Unavailable = errors.New("direct IPv6 is unavailable on this network")
+	nat64WellKnownPrefix     = netip.MustParsePrefix("64:ff9b::/96")
+	blockedNetworks          = [...]netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),       // this network
 		netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT
 		netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
@@ -50,6 +55,161 @@ var (
 		netip.MustParsePrefix("fec0::/10"),       // site-local
 	}
 )
+
+// clientDirectOutbound preserves the native direct outbound's lifecycle and
+// flow support while enforcing the current IPv6 policy at dial time.
+type clientDirectOutbound struct {
+	*direct.Outbound
+	liveIPv6 func() bool
+	router   adapter.DNSRouter
+	query    adapter.DNSQueryOptions
+}
+
+func newClientDirectOutbound(ctx context.Context, base *direct.Outbound, options option.DirectOutboundOptions, liveIPv6 func() bool) (*clientDirectOutbound, error) {
+	query, err := boxdialer.NewDNSQueryOptions(ctx, options.DomainResolver, false)
+	if err != nil {
+		return nil, err
+	}
+	query.Strategy = C.DomainStrategyIPv4Only
+	return &clientDirectOutbound{Outbound: base, liveIPv6: liveIPv6, router: service.FromContext[adapter.DNSRouter](ctx), query: query}, nil
+}
+
+func (o *clientDirectOutbound) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+	if network == N.NetworkICMP && destination.Unmap().Is6() && !o.liveIPv6() && PublicDestination(destination) {
+		return adapter.PreMatchReject
+	}
+	return o.Outbound.PreMatchFlow(network, destination)
+}
+
+func (o *clientDirectOutbound) WritePackets(packets [][]byte) error {
+	if !o.liveIPv6() {
+		packets = withoutPublicIPv6Packets(packets)
+		if len(packets) == 0 {
+			return nil
+		}
+	}
+	return o.Outbound.WritePackets(packets)
+}
+
+func withoutPublicIPv6Packets(packets [][]byte) [][]byte {
+	blocked := func(packet []byte) bool {
+		return len(packet) >= 40 && packet[0]>>4 == 6 && PublicDestination(netip.AddrFrom16([16]byte(packet[24:40])))
+	}
+	first := slices.IndexFunc(packets, blocked)
+	if first < 0 {
+		return packets
+	}
+	allowed := slices.Clone(packets[:first])
+	for _, packet := range packets[first+1:] {
+		if !blocked(packet) {
+			allowed = append(allowed, packet)
+		}
+	}
+	return allowed
+}
+
+func (o *clientDirectOutbound) ipv4Lookup(ctx context.Context, destination M.Socksaddr) ([]netip.Addr, error) {
+	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.Outbound, metadata.Destination = o.Tag(), destination
+	addresses, err := o.router.Lookup(log.ContextWithOverrideLevel(ctx, log.LevelDebug), destination.Fqdn, o.query)
+	if err != nil {
+		return nil, err
+	}
+	if len(addresses) == 0 {
+		return nil, &net.DNSError{Err: "no IPv4 address", Name: destination.Fqdn}
+	}
+	return directIPv4Candidates(destination, addresses)
+}
+
+func directIPv4Candidates(destination M.Socksaddr, candidates []netip.Addr) ([]netip.Addr, error) {
+	if destination.Addr.Unmap().Is6() {
+		return nil, errDirectIPv6Unavailable
+	}
+	if !slices.ContainsFunc(candidates, func(addr netip.Addr) bool { return addr.Is6() }) {
+		return candidates, nil
+	}
+	filtered := make([]netip.Addr, 0, len(candidates))
+	for _, address := range candidates {
+		if address.Unmap().Is4() {
+			filtered = append(filtered, address.Unmap())
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, errDirectIPv6Unavailable
+	}
+	return filtered, nil
+}
+
+func (o *clientDirectOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if o.liveIPv6() {
+		return o.Outbound.DialContext(ctx, network, destination)
+	}
+	if destination.Addr.Unmap().Is6() {
+		return nil, errDirectIPv6Unavailable
+	}
+	if !destination.IsDomain() {
+		return o.Outbound.DialContext(ctx, network, destination)
+	}
+	addresses, err := o.ipv4Lookup(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	return o.Outbound.DialParallel(ctx, network, destination, addresses)
+}
+
+func (o *clientDirectOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if o.liveIPv6() {
+		return o.Outbound.ListenPacket(ctx, destination)
+	}
+	if destination.Addr.Unmap().Is6() {
+		return nil, errDirectIPv6Unavailable
+	}
+	if !destination.IsDomain() {
+		return o.Outbound.ListenPacket(ctx, destination)
+	}
+	addresses, err := o.ipv4Lookup(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	conn, address, err := o.Outbound.ListenSerialNetworkPacket(ctx, destination, addresses, nil, nil, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	return bufio.NewNATPacketConn(bufio.NewPacketConn(conn), M.SocksaddrFrom(address, destination.Port), destination), nil
+}
+
+func (o *clientDirectOutbound) DialParallel(ctx context.Context, network string, destination M.Socksaddr, candidates []netip.Addr) (net.Conn, error) {
+	if !o.liveIPv6() {
+		var err error
+		candidates, err = directIPv4Candidates(destination, candidates)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return o.Outbound.DialParallel(ctx, network, destination, candidates)
+}
+
+func (o *clientDirectOutbound) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, candidates []netip.Addr, strategy *C.NetworkStrategy, interfaces, fallback []C.InterfaceType, delay time.Duration) (net.Conn, error) {
+	if !o.liveIPv6() {
+		var err error
+		candidates, err = directIPv4Candidates(destination, candidates)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return o.Outbound.DialParallelNetwork(ctx, network, destination, candidates, strategy, interfaces, fallback, delay)
+}
+
+func (o *clientDirectOutbound) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, candidates []netip.Addr, strategy *C.NetworkStrategy, interfaces, fallback []C.InterfaceType, delay time.Duration) (net.PacketConn, netip.Addr, error) {
+	if !o.liveIPv6() {
+		var err error
+		candidates, err = directIPv4Candidates(destination, candidates)
+		if err != nil {
+			return nil, netip.Addr{}, err
+		}
+	}
+	return o.Outbound.ListenSerialNetworkPacket(ctx, destination, candidates, strategy, interfaces, fallback, delay)
+}
 
 func publicDestination(destination M.Socksaddr) error {
 	if !PublicDestination(destination.Addr) {

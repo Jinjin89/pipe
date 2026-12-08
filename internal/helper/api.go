@@ -15,7 +15,7 @@ const (
 	// Label is the launchd label (macOS); the systemd unit is pipe-helper.service.
 	Label = "io.pipe.helper"
 	// ProtocolVersion changes only when the wire format does.
-	ProtocolVersion = 4
+	ProtocolVersion = 5
 )
 
 // Info states.

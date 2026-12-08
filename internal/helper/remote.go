@@ -455,7 +455,11 @@ func (r *Remote) SyncLogs() {
 			return
 		}
 		for _, e := range res.Entries {
-			r.opts.Logs.Add(e.Level, e.Source, e.Message)
+			at, err := time.Parse(time.RFC3339Nano, e.Time)
+			if err != nil {
+				at = time.Time{}
+			}
+			r.opts.Logs.AddAt(at, e.Level, e.Source, e.Message)
 		}
 		r.mu.Lock()
 		r.logCursor = res.Next

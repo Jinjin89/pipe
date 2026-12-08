@@ -35,7 +35,7 @@ func TestProfileProbeWire(t *testing.T) {
 		}
 	})
 	remote := NewRemote(RemoteOptions{Socket: r.sock, Version: "1.2.3"})
-	if info := remote.Info(); info.State != StateOK || ProtocolVersion != 4 {
+	if info := remote.Info(); info.State != StateOK || ProtocolVersion != 5 {
 		t.Fatalf("probe protocol = %d, info = %+v", ProtocolVersion, info)
 	}
 	for _, wantCountry := range []string{"JP", ""} {

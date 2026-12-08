@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func ipv6DefaultInterfaces() (map[int]struct{}, error) {
+func ipv6DefaultInterfaces(_ string) (map[int]struct{}, error) {
 	var table *windows.MibIpForwardTable2
 	if err := windows.GetIpForwardTable2(windows.AF_INET6, &table); err != nil {
 		if err == windows.ERROR_NOT_FOUND {

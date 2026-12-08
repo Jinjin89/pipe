@@ -114,16 +114,13 @@ func TestFastPacketNameSelection(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			fakeConn := &recordedPacketConn{}
 			fakeOutbound := &fakeHysteriaPacketOutbound{conn: fakeConn}
-			reports := 0
-			conn, err := listenFastPacket(test.ctx, test.destination, fakeOutbound.ListenPacket, func(context.Context, error) {
-				reports++
-			})
+			conn, err := listenFastPacket(test.ctx, test.destination, fakeOutbound.ListenPacket)
 			if test.wantErr != nil {
 				if err != test.wantErr {
 					t.Fatalf("got error %v, want %v", err, test.wantErr)
 				}
-				if fakeOutbound.calls != 0 || reports != 0 {
-					t.Fatalf("named retry opened a packet conn or reported success: calls=%d reports=%d", fakeOutbound.calls, reports)
+				if fakeOutbound.calls != 0 {
+					t.Fatalf("named retry opened %d packet connections", fakeOutbound.calls)
 				}
 				return
 			}
@@ -133,8 +130,8 @@ func TestFastPacketNameSelection(t *testing.T) {
 			if fakeOutbound.dest != test.want {
 				t.Fatalf("outbound destination = %v, want %v", fakeOutbound.dest, test.want)
 			}
-			if reports != 1 {
-				t.Fatalf("reports = %d, want 1", reports)
+			if fakeOutbound.calls != 1 {
+				t.Fatalf("opened %d packet connections, want 1", fakeOutbound.calls)
 			}
 			if test.want == test.destination && conn != fakeConn {
 				t.Fatal("unchanged destination unexpectedly wrapped")
@@ -157,7 +154,7 @@ func TestFastPacketConnRenamesOnlyItsDestinationAndMapsReplies(t *testing.T) {
 	})
 	fakeConn := &recordedPacketConn{}
 	fakeOutbound := &fakeHysteriaPacketOutbound{conn: fakeConn}
-	conn, err := listenFastPacket(ctx, original, fakeOutbound.ListenPacket, nil)
+	conn, err := listenFastPacket(ctx, original, fakeOutbound.ListenPacket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +244,7 @@ func TestFastPacketConnMatchesIPv4InIPv6Form(t *testing.T) {
 		InboundType: C.TypeTun, Destination: original, Protocol: C.ProtocolQUIC, Domain: name.Fqdn,
 	})
 	fakeConn := &recordedPacketConn{}
-	conn, err := listenFastPacket(ctx, original, (&fakeHysteriaPacketOutbound{conn: fakeConn}).ListenPacket, nil)
+	conn, err := listenFastPacket(ctx, original, (&fakeHysteriaPacketOutbound{conn: fakeConn}).ListenPacket)
 	if err != nil {
 		t.Fatal(err)
 	}

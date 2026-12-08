@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/log"
 )
@@ -52,6 +53,19 @@ func TestSetLevel(t *testing.T) {
 	r.Add(Error, "pipe", "yes")
 	if got, _ := r.Since(0, 0); len(got) != 2 {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestAddAtPreservesTimestamps(t *testing.T) {
+	r := New(4)
+	r.now = func() time.Time { return time.Date(2026, time.December, 7, 9, 10, 11, 120000000, time.UTC) }
+	r.AddAt(time.Date(2026, time.December, 6, 23, 58, 59, 987654321, time.FixedZone("UTC+2", 7200)), Warn, "core", "original")
+	r.AddAt(time.Time{}, Info, "core", "zero time")
+	r.Add(Info, "pipe", "local")
+	got, _ := r.Since(0, 0)
+	if len(got) != 3 || got[0].Time != "2026-12-06T21:58:59.987Z" ||
+		got[1].Time != "2026-12-07T09:10:11.120Z" || got[2].Time != got[1].Time {
+		t.Fatalf("timestamps %+v", got)
 	}
 }
 

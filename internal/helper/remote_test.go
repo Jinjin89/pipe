@@ -546,7 +546,8 @@ func TestRemoteSession(t *testing.T) {
 	if st := r.Status(); st.State != clientctl.StateOn || st.Profile != "phone" {
 		t.Fatalf("status %+v", st)
 	}
-	srv.ring.Add("warn", "engine", "something odd")
+	at := time.Date(2026, time.December, 6, 1, 2, 3, 456000000, time.UTC)
+	srv.ring.AddAt(at, "warn", "engine", "something odd")
 	if e, _ := logs.Since(0, 0); len(e) != 0 {
 		t.Fatal("logs must be fetched on demand, not pumped")
 	}
@@ -555,7 +556,7 @@ func TestRemoteSession(t *testing.T) {
 	if e, _ := logs.Since(0, 0); len(e) != 1 {
 		t.Fatalf("logs %v", e)
 	}
-	if e, _ := logs.Since(0, 0); e[0].Level != "warn" || e[0].Source != "engine" || e[0].Message != "something odd" {
+	if e, _ := logs.Since(0, 0); e[0].Level != "warn" || e[0].Source != "engine" || e[0].Message != "something odd" || e[0].Time != "2026-12-06T01:02:03.456Z" {
 		t.Fatalf("entry %+v", e[0])
 	}
 	time.Sleep(700 * time.Millisecond) // longer than both lease waits

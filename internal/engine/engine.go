@@ -16,7 +16,9 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,7 +50,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/vless"
 	"github.com/sagernet/sing-box/protocol/vmess"
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/control"
 	SJSON "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
@@ -70,17 +71,22 @@ const (
 type Object map[string]any
 
 type Options struct {
-	Config           Object
-	RuleSets         []string
-	GetCertificate   func(*tls.ClientHelloInfo) (*tls.Certificate, error)
-	Server           bool
-	DeviceIDs        []string
-	Overload         *overload.Guard
-	ObserveFastDial  func(error)
-	ObserveTraffic   func()
-	ObserveFastStall func()
-	VPN              *VPNOptions
-	Relay            Relay
+	Config              Object
+	RuleSets            []string
+	GetCertificate      func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	Server              bool
+	DeviceIDs           []string
+	Overload            *overload.Guard
+	ObserveFastDial     func(error)
+	ObserveTraffic      func()
+	ObserveFastStall    func()
+	IPv6Allowed         bool
+	NetworkIPv6Check    func(iface string) bool
+	ObserveFastDemand   func(gen uint64)
+	ObserveFastProgress func(gen uint64)
+	ObserveFastFailure  func(gen uint64, err error)
+	VPN                 *VPNOptions
+	Relay               Relay
 	// DisableRelayCooldown lets each dial in a single-use probe engine try
 	// the relay independently.
 	DisableRelayCooldown bool
@@ -112,6 +118,15 @@ type Instance struct {
 	resetMu   sync.Mutex
 	started   bool
 	closed    bool
+	fastGen   atomic.Uint64
+
+	ipv6Allowed         bool
+	boundInterface      string
+	autoDetectInterface bool
+	liveIPv6            atomic.Bool
+	checkIPv6           func(string) bool
+	proxyDNS            []*proxyDNS
+	events              networkEventFunnel
 
 	continuousNs     func() uint64
 	lastNativeReset  atomic.Uint64
@@ -119,7 +134,14 @@ type Instance struct {
 }
 
 func New(ctx context.Context, options Options) (*Instance, error) {
-	instance := &Instance{reloads: make(map[string]*reloadableInbound)}
+	instance := &Instance{reloads: make(map[string]*reloadableInbound), ipv6Allowed: options.IPv6Allowed, checkIPv6: options.NetworkIPv6Check}
+	if instance.checkIPv6 == nil {
+		instance.checkIPv6 = NetworkIPv6ForInterface
+	}
+	instance.fastGen.Store(1)
+	instance.events.changed = instance.onPhysicalNetworkChange
+	instance.continuousNs = newContinuousNSClock()
+	instance.events.continuousNs = func() uint64 { return instance.continuousNs() }
 	if options.Server {
 		instance.sessions = newDeviceSessions(options.DeviceIDs, options.Overload)
 	} else {
@@ -148,8 +170,8 @@ func New(ctx context.Context, options Options) (*Instance, error) {
 	}
 	block.RegisterOutbound(out)
 	group.RegisterSelector(out)
-	registerOutbounds(out, options, instance.relay)
-	registerQUIC(in, out, instance.reloads, options, instance.relay, instance.sessions)
+	registerOutbounds(out, options, instance.relay, instance.LiveIPv6)
+	registerQUIC(in, out, instance.reloads, options, instance.relay, &instance.fastGen, instance.sessions)
 	if instance.relay != nil && instance.relay.stealth {
 		outbound.Register(out, relayTCPType, instance.relay.newTCPOutbound)
 	}
@@ -157,7 +179,27 @@ func New(ctx context.Context, options Options) (*Instance, error) {
 	local.RegisterTransport(dnsTransport)
 	hosts.RegisterTransport(dnsTransport)
 	transport.RegisterHTTPS(dnsTransport)
-	dns.RegisterTransport(dnsTransport, BootstrapDNSType, newBootstrapDNS)
+	bootstrapIPv6 := make(map[string]bool)
+	dns.RegisterTransport(dnsTransport, BootstrapDNSType, func(ctx context.Context, logger log.ContextLogger, tag string, opts bootstrapDNSOptions) (adapter.DNSTransport, error) {
+		result, err := newBootstrapDNS(ctx, logger, tag, opts)
+		if err != nil {
+			return nil, err
+		}
+		bootstrap := result.(*bootstrapDNS)
+		bootstrap.liveIPv6, bootstrap.ipv6Upstreams = instance.LiveIPv6, bootstrapIPv6
+		return bootstrap, nil
+	})
+	dns.RegisterTransport(dnsTransport, ProxyDNSType, func(ctx context.Context, logger log.ContextLogger, tag string, opts proxyDNSOptions) (adapter.DNSTransport, error) {
+		proxy, err := newProxyDNS(ctx, logger, tag, opts, instance.fastGen.Load, options.ObserveFastDemand, options.ObserveTraffic)
+		if err != nil {
+			return nil, err
+		}
+		instance.proxyDNS = append(instance.proxyDNS, proxy)
+		return proxy, nil
+	})
+	dns.RegisterTransport(dnsTransport, DomesticDNSType, func(ctx context.Context, logger log.ContextLogger, tag string, opts domesticDNSOptions) (adapter.DNSTransport, error) {
+		return newDomesticDNS(ctx, logger, tag, opts, instance.LiveIPv6)
+	})
 	dns.RegisterTransport[struct{}](dnsTransport, LANDNSType, func(ctx context.Context, logger log.ContextLogger, tag string, _ struct{}) (adapter.DNSTransport, error) {
 		return newLANDNS(ctx, logger, tag, options.LANDNSServers, tunAddresses(options.Config))
 	})
@@ -177,6 +219,24 @@ func New(ctx context.Context, options Options) (*Instance, error) {
 	decoded, err := instance.decode(options.Config)
 	if err != nil {
 		return nil, err
+	}
+	if decoded.Route != nil {
+		instance.boundInterface = decoded.Route.DefaultInterface
+		instance.autoDetectInterface = decoded.Route.AutoDetectInterface
+	}
+	if decoded.DNS != nil {
+		for index, server := range decoded.DNS.Servers {
+			if opts, ok := server.Options.(*option.RemoteHTTPSDNSServerOptions); ok {
+				address, _ := netip.ParseAddr(opts.Server)
+				if address.Unmap().Is6() {
+					tag := server.Tag
+					if tag == "" {
+						tag = strconv.Itoa(index)
+					}
+					bootstrapIPv6[tag] = true
+				}
+			}
+		}
 	}
 	if instance.relay != nil {
 		instance.relay.noCooldown = options.DisableRelayCooldown
@@ -207,31 +267,35 @@ func New(ctx context.Context, options Options) (*Instance, error) {
 			decoded.Route.RuleSet = append(decoded.Route.RuleSet, set)
 		}
 	}
+	filteredDesktop := runtime.GOOS == "darwin" && !options.Server && options.VPN == nil && decoded.Route != nil && decoded.Route.AutoDetectInterface
+	if filteredDesktop {
+		monitor := &filteredInterfaceMonitor{funnel: &instance.events}
+		instance.events.notifyNative = monitor.notify
+		instance.ctx = service.ContextWithRegistry(instance.ctx, service.RegistryFromContext(instance.ctx).Clone())
+		instance.ctx = service.ContextWith[adapter.PlatformInterface](instance.ctx, &desktopMonitorPlatform{monitor: monitor})
+		if decoded.Log == nil {
+			decoded.Log = &option.LogOptions{}
+		}
+		if decoded.Log.Output == "" && !decoded.Log.Disabled {
+			// A platform adapter otherwise changes sing-box's default to io.Discard.
+			decoded.Log.Output = "stderr"
+		}
+	}
 	// Do not set box.Options.PlatformLogWriter: it forces ./cache.db.
 	instance.box, err = box.New(box.Options{Options: decoded, Context: instance.ctx})
 	if err != nil {
 		return nil, err
 	}
 	monitor := instance.box.Network().InterfaceMonitor()
-	if instance.relay != nil && instance.vpn == nil && (instance.relay.fast || instance.relay.stealth) {
-		// Register before any OnNetworkChange subscribers.
-		instance.relay.watchNetwork(monitor)
-	}
 	if monitor != nil {
-		instance.continuousNs = newContinuousNSClock()
-		callback := monitor.RegisterCallback(func(defaultInterface *control.Interface, _ int) {
-			if defaultInterface == nil {
-				return
-			}
-			instance.resetMu.Lock()
-			defer instance.resetMu.Unlock()
-			if !instance.started || instance.closed || instance.ctx.Err() != nil {
-				return
-			}
-			instance.lastNativeReset.Store(instance.continuousNs())
-			instance.clearDNSCache()
-		})
-		instance.nativeResetUnreg = func() { monitor.UnregisterCallback(callback) }
+		if !filteredDesktop {
+			callback := monitor.RegisterCallback(instance.events.observe)
+			instance.nativeResetUnreg = func() { monitor.UnregisterCallback(callback) }
+		}
+		if instance.relay != nil && instance.vpn == nil {
+			// The funnel owns relay resets for monitored desktops.
+			instance.relay.monitorResets = true
+		}
 	}
 	if options.LogWriter != nil && !options.Server {
 		if factory := service.FromContext[log.Factory](instance.ctx); factory != nil {
@@ -289,6 +353,8 @@ func readRuleSet(name string) (option.RuleSet, error) {
 }
 
 func (i *Instance) Start() error {
+	// Outbounds and DNS can be used during sing-box startup.
+	i.refreshLiveIPv6()
 	if err := i.box.Start(); err != nil {
 		return err
 	}
@@ -298,6 +364,10 @@ func (i *Instance) Start() error {
 	}
 	i.resetMu.Lock()
 	i.started = true
+	i.refreshLiveIPv6()
+	if monitor := i.box.Network().InterfaceMonitor(); monitor != nil && i.nativeResetUnreg != nil {
+		i.events.start(monitor.DefaultInterface())
+	}
 	i.resetMu.Unlock()
 	return nil
 }
@@ -307,11 +377,9 @@ func (i *Instance) Close() error {
 		i.resetMu.Lock()
 		i.closed = true
 		i.resetMu.Unlock()
+		i.events.close()
 		if i.nativeResetUnreg != nil {
 			i.nativeResetUnreg()
-		}
-		if i.relay != nil && i.relay.stopMonitor != nil {
-			i.relay.stopMonitor()
 		}
 		var revoked []*session
 		if i.sessions != nil {
@@ -355,6 +423,7 @@ func (i *Instance) resetNetwork(slept time.Duration) bool {
 	if i.relay != nil {
 		i.relay.reset()
 	}
+	i.refreshLiveIPv6()
 	i.box.Network().ResetNetwork(i.ctx)
 	i.clearDNSCache()
 	return true
@@ -379,19 +448,109 @@ func (i *Instance) selector() *group.Selector {
 }
 
 func (i *Instance) SelectTier(tier string) error {
-	if selector := i.selector(); selector != nil && selector.SelectOutbound(tier) {
-		return nil
+	i.resetMu.Lock()
+	defer i.resetMu.Unlock()
+	if selector := i.selector(); selector != nil {
+		previous := selector.Selected("tcp")
+		if selector.SelectOutbound(tier) {
+			if previous == nil || previous.Tag() != tier {
+				for _, proxy := range i.proxyDNS {
+					proxy.SwitchTier(tier)
+				}
+				i.clearDNSCache()
+			}
+			return nil
+		}
 	}
 	return fmt.Errorf("tier %q is unavailable", tier)
 }
 
 func (i *Instance) OnNetworkChange(reset func()) func() {
-	monitor := i.box.Network().InterfaceMonitor()
-	if monitor == nil {
-		return func() {}
+	return i.OnNetworkEvent(func(event NetworkEvent) {
+		if event.InterfaceChanged {
+			reset()
+		}
+	})
+}
+
+// RetireFast closes Fast's shared client after it has been demoted as dead.
+func (i *Instance) RetireFast() {
+	i.RetireFastGeneration(0)
+}
+
+// FastGeneration returns the generation of the shared Fast client.
+func (i *Instance) FastGeneration() uint64 { return i.fastGen.Load() }
+
+// RetireFastGeneration closes Fast only if it still matches the checked generation.
+// An expected generation of zero retires the current generation unconditionally.
+func (i *Instance) RetireFastGeneration(expected uint64) bool {
+	i.resetMu.Lock()
+	defer i.resetMu.Unlock()
+	if expected != 0 && i.fastGen.Load() != expected {
+		return false
 	}
-	callback := monitor.RegisterCallback(func(_ *control.Interface, _ int) { reset() })
-	return func() { monitor.UnregisterCallback(callback) }
+	if i.box != nil && !i.closed {
+		if fast, ok := i.box.Outbound().Outbound("fast"); ok {
+			if !retireFastOutbound(i.ctx, fast, &i.fastGen, expected) {
+				return false
+			}
+			if logger := service.FromContext[log.Factory](i.ctx); logger != nil {
+				logger.NewLogger("outbound/fast").Warn("retired dead Fast client")
+			}
+			return true
+		}
+	}
+	return advanceFastCounter(&i.fastGen, expected)
+}
+
+func advanceFastCounter(counter *atomic.Uint64, expected uint64) bool {
+	if expected != 0 {
+		return counter.CompareAndSwap(expected, expected+1)
+	}
+	counter.Add(1)
+	return true
+}
+
+// LiveIPv6 reports whether the current physical network may use IPv6.
+func (i *Instance) LiveIPv6() bool { return i.liveIPv6.Load() }
+
+// RefreshLiveIPv6 reads the current route and expires DNS answers when the usable family changes.
+func (i *Instance) RefreshLiveIPv6() bool {
+	i.resetMu.Lock()
+	defer i.resetMu.Unlock()
+	previous := i.LiveIPv6()
+	if i.closed {
+		return previous
+	}
+	i.refreshLiveIPv6()
+	current := i.LiveIPv6()
+	if previous != current {
+		i.clearDNSCache()
+	}
+	return current
+}
+
+func (i *Instance) refreshLiveIPv6() {
+	i.liveIPv6.Store(i.canUseIPv6())
+}
+
+func (i *Instance) canUseIPv6() bool {
+	if !i.ipv6Allowed {
+		return false
+	}
+	if i.vpn != nil {
+		return true
+	}
+	if i.boundInterface != "" {
+		return i.checkIPv6(i.boundInterface)
+	}
+	if i.autoDetectInterface && i.box != nil {
+		if monitor := i.box.Network().InterfaceMonitor(); monitor != nil {
+			iface := monitor.DefaultInterface()
+			return iface != nil && iface.Name != "" && i.checkIPv6(iface.Name)
+		}
+	}
+	return i.checkIPv6("")
 }
 
 // DefaultInterface returns the physical uplink selected by the running
@@ -590,12 +749,15 @@ func (p *sharedCertificate) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Cer
 	return p.getCertificate(hello)
 }
 
-func registerOutbounds(registry *outbound.Registry, options Options, relay *relayState) {
+func registerOutbounds(registry *outbound.Registry, options Options, relay *relayState, liveIPv6 func() bool) {
 	outbound.Register(registry, C.TypeDirect,
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, opts option.DirectOutboundOptions) (adapter.Outbound, error) {
 			base, err := direct.NewOutbound(ctx, router, logger, tag, opts)
-			if err != nil || !options.Server || tag != "direct" {
+			if err != nil || tag != "direct" {
 				return base, err
+			}
+			if !options.Server {
+				return newClientDirectOutbound(ctx, base.(*direct.Outbound), opts, liveIPv6)
 			}
 			return newServerGuardedOutbound(base, func(_ string, destination M.Socksaddr) error {
 				return publicDestination(destination)

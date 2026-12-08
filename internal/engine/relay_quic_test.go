@@ -222,7 +222,7 @@ func testRelayFastProbeDeadlineDuringSharedLogin(t *testing.T, noCooldown bool) 
 		fast := observedFast{relay: state, observe: func(error) {
 			t.Error("probe timeout was reported as an application dial")
 		}}
-		fast.report(probe, probe.Err())
+		fast.report(probe, 1, probe.Err())
 		dial := func(_ context.Context, viaRelay bool) (bool, error) {
 			return viaRelay, nil
 		}

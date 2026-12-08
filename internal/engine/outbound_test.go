@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -20,13 +21,211 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/protocol/direct"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 type dialRecorder struct {
 	adapter.Outbound
 	got M.Socksaddr
+}
+
+func TestClientDirectOutboundRejectsLiteralIPv6BeforeDial(t *testing.T) {
+	outbound := &clientDirectOutbound{liveIPv6: func() bool { return false }}
+	destination := M.ParseSocksaddrHostPort("2409:8c00::1", 443)
+	if _, err := outbound.DialContext(t.Context(), N.NetworkTCP, destination); !errors.Is(err, errDirectIPv6Unavailable) {
+		t.Fatalf("IPv6 TCP dial error = %v", err)
+	}
+	if _, err := outbound.ListenPacket(t.Context(), destination); !errors.Is(err, errDirectIPv6Unavailable) {
+		t.Fatalf("IPv6 UDP dial error = %v", err)
+	}
+	if _, err := outbound.DialParallelNetwork(t.Context(), N.NetworkTCP, destination, nil, nil, nil, nil, 0); !errors.Is(err, errDirectIPv6Unavailable) {
+		t.Fatalf("parallel IPv6 dial error = %v", err)
+	}
+}
+
+func TestClientDirectOutboundGatesPublicICMPv6(t *testing.T) {
+	public := netip.MustParseAddr("2409:8c00::1")
+	local := netip.MustParseAddr("fd00::1")
+	for _, allowed := range []bool{false, true} {
+		instance := &Instance{ipv6Allowed: allowed, checkIPv6: func(string) bool { return false }}
+		instance.refreshLiveIPv6()
+		out := &clientDirectOutbound{Outbound: &direct.Outbound{}, liveIPv6: instance.LiveIPv6}
+		if got := out.PreMatchFlow(N.NetworkICMP, public); got != adapter.PreMatchReject {
+			t.Fatalf("public ICMPv6 with preference %v got %v, want reject", allowed, got)
+		}
+		if got := out.PreMatchFlow(N.NetworkICMP, local); got != adapter.PreMatchContinue {
+			t.Fatalf("local ICMPv6 got %v", got)
+		}
+	}
+}
+
+func TestClientDirectOutboundDropsPreviouslyAdmittedPublicIPv6Packets(t *testing.T) {
+	ipv6Packet := func(destination string) []byte {
+		packet := make([]byte, 48)
+		packet[0] = 0x60
+		packet[6] = 58 // ICMPv6
+		address := netip.MustParseAddr(destination).As16()
+		copy(packet[24:40], address[:])
+		return packet
+	}
+	public := ipv6Packet("2409:8c00::1")
+	local := ipv6Packet("fd00::1")
+	v4 := []byte{0x45}
+	truncated := []byte{0x60}
+	batch := [][]byte{local, public, v4, truncated}
+	if got := withoutPublicIPv6Packets(batch); !slices.EqualFunc(got, [][]byte{local, v4, truncated}, bytes.Equal) || !bytes.Equal(batch[1], public) {
+		t.Fatalf("filtered packet batch = %v, original batch = %v", got, batch)
+	}
+	// With IPv6 withdrawn an all-public batch must finish without using the
+	// native packet port, which is intentionally absent in this fixture.
+	out := &clientDirectOutbound{liveIPv6: func() bool { return false }}
+	if err := out.WritePackets([][]byte{public}); err != nil {
+		t.Fatalf("dropping a previously admitted packet returned %v", err)
+	}
+}
+
+type directTestDNSRouter struct {
+	adapter.DNSRouter
+	lookup func(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error)
+}
+
+func (r directTestDNSRouter) Lookup(ctx context.Context, name string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	return r.lookup(ctx, name, options)
+}
+
+func TestClientDirectOutboundLooksUpAndDialsOnlyIPv4(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	instance, err := New(t.Context(), Options{Config: Object{"outbounds": []Object{{"type": "direct", "tag": "direct"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := instance.box.Outbound().Outbound("direct")
+	direct := out.(*clientDirectOutbound)
+	port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
+	domain := M.ParseSocksaddrHostPort("origin.example", port)
+	v4, v6 := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("2001:db8::1")
+	var queries int
+	direct.router = directTestDNSRouter{lookup: func(_ context.Context, name string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+		queries++
+		if name != domain.Fqdn || options.Strategy != C.DomainStrategyIPv4Only {
+			t.Errorf("DNS lookup for %q with strategy %v", name, options.Strategy)
+		}
+		return []netip.Addr{v6, v4}, nil
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conn, err := direct.DialContext(ctx, N.NetworkTCP, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if queries != 1 {
+		t.Fatalf("got %d lookups, want 1", queries)
+	}
+	if _, err := direct.DialParallelNetwork(ctx, N.NetworkTCP, domain, []netip.Addr{v6}, nil, nil, nil, 0); !errors.Is(err, errDirectIPv6Unavailable) {
+		t.Fatalf("IPv6-only candidate set error = %v", err)
+	}
+	conn, err = direct.DialParallelNetwork(ctx, N.NetworkTCP, domain, []netip.Addr{v6, v4}, nil, nil, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+}
+
+func TestInstanceLiveIPv6HonorsUserPolicyAndInjectedCheck(t *testing.T) {
+	var checked []string
+	instance, err := New(t.Context(), Options{
+		Config:      Object{"outbounds": []Object{{"type": "direct", "tag": "direct"}}},
+		IPv6Allowed: true,
+		NetworkIPv6Check: func(iface string) bool {
+			checked = append(checked, iface)
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	instance.refreshLiveIPv6()
+	if !instance.LiveIPv6() || len(checked) != 1 || checked[0] != "" {
+		t.Fatalf("unbound IPv6 availability %v, checked %v", instance.LiveIPv6(), checked)
+	}
+	instance.autoDetectInterface = true
+	instance.refreshLiveIPv6()
+	if monitor := instance.box.Network().InterfaceMonitor(); monitor != nil {
+		if monitor.DefaultInterface() != nil || instance.LiveIPv6() || len(checked) != 1 {
+			t.Fatalf("empty monitored uplink used unrelated interfaces, availability %v, checked %v", instance.LiveIPv6(), checked)
+		}
+	} else if !instance.LiveIPv6() || len(checked) != 2 || checked[1] != "" {
+		t.Fatalf("IPv6 without a monitor %v, checked %v", instance.LiveIPv6(), checked)
+	}
+	nChecks := len(checked)
+	instance.ipv6Allowed = false
+	instance.refreshLiveIPv6()
+	if instance.LiveIPv6() || len(checked) != nChecks {
+		t.Fatalf("user-disabled IPv6 availability %v, checked %v", instance.LiveIPv6(), checked)
+	}
+}
+
+func TestRefreshLiveIPv6UsesExplicitBoundInterface(t *testing.T) {
+	var checked []string
+	instance, err := New(t.Context(), Options{
+		Config:      Object{"route": Object{"default_interface": "en0"}},
+		IPv6Allowed: true,
+		NetworkIPv6Check: func(iface string) bool {
+			checked = append(checked, iface)
+			return iface == "en0"
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	if instance.DefaultInterface() != "" {
+		t.Fatal("fixture should have no monitored IPv4 uplink before start")
+	}
+	if !instance.RefreshLiveIPv6() || !instance.LiveIPv6() || !slices.Equal(checked, []string{"en0"}) {
+		t.Fatalf("bound IPv6 availability %v, checked %v", instance.LiveIPv6(), checked)
+	}
+}
+
+type ipv6TestRouter struct {
+	adapter.DNSRouter
+	clears int
+}
+
+func (r *ipv6TestRouter) ClearCache() { r.clears++ }
+
+func TestRefreshLiveIPv6ClearsDNSOnlyOnEligibilityChange(t *testing.T) {
+	router := &ipv6TestRouter{}
+	ctx := service.ContextWith[adapter.DNSRouter](t.Context(), router)
+	available := false
+	instance := &Instance{ctx: ctx, ipv6Allowed: true, checkIPv6: func(iface string) bool {
+		if iface != "" {
+			t.Errorf("unbound IPv6 scan received interface %q", iface)
+		}
+		return available
+	}}
+	for step, want := range []bool{false, true, true, false} {
+		available = want
+		if got := instance.RefreshLiveIPv6(); got != want || instance.LiveIPv6() != want {
+			t.Fatalf("step %d published IPv6 %v, want %v", step, got, want)
+		}
+		if count := []int{0, 1, 1, 2}[step]; router.clears != count {
+			t.Fatalf("step %d cleared DNS %d times, want %d", step, router.clears, count)
+		}
+	}
 }
 
 func (d *dialRecorder) DialContext(_ context.Context, _ string, destination M.Socksaddr) (net.Conn, error) {

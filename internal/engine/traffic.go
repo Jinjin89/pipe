@@ -38,9 +38,9 @@ func proxyTier(metadata adapter.InboundContext) string {
 	}
 }
 
-func (t *trafficTracker) RoutedConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) net.Conn {
+func (t *trafficTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) net.Conn {
 	tier := proxyTier(metadata)
-	if tier == "" {
+	if tier == "" || ctx.Value(probeContextKey{}) != nil {
 		return conn
 	}
 	t.observe()
@@ -53,8 +53,8 @@ func (t *trafficTracker) RoutedConnection(_ context.Context, conn net.Conn, meta
 	return &watchedDownload{CounterConn: counted, watch: watch}
 }
 
-func (t *trafficTracker) RoutedPacketConnection(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) N.PacketConn {
-	if proxyTier(metadata) == "" {
+func (t *trafficTracker) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) N.PacketConn {
+	if proxyTier(metadata) == "" || ctx.Value(probeContextKey{}) != nil {
 		return conn
 	}
 	t.observe()

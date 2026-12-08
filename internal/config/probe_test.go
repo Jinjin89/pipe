@@ -24,6 +24,9 @@ func TestBuildProbeNamedEndpoints(t *testing.T) {
 	if got := compiled.Config["route"]; !reflect.DeepEqual(got, engine.Object{"default_interface": "uplink0"}) {
 		t.Fatalf("unexpected probe route options %v", got)
 	}
+	if !compiled.IPv6Allowed || compiled.NetworkIPv6Check == nil {
+		t.Fatal("bound probe must enable IPv6 and check the uplink")
+	}
 	if got := compiled.Config["log"]; !reflect.DeepEqual(got, engine.Object{"disabled": true}) {
 		t.Fatalf("unexpected probe log options %v", got)
 	}
@@ -72,6 +75,9 @@ func TestBuildProbeLiteralOrigin(t *testing.T) {
 	}
 	if compiled.Config["route"] != nil {
 		t.Fatal("unbound probe has route options")
+	}
+	if compiled.IPv6Allowed || compiled.NetworkIPv6Check != nil {
+		t.Fatal("unbound probe with IPv6 disabled has unexpected IPv6 options")
 	}
 	outbounds := clientOutboundsByTag(compiled)
 	if len(outbounds) != 2 || outbounds["fast"]["domain_resolver"] != nil {

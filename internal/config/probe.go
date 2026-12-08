@@ -49,10 +49,12 @@ func BuildProbe(options ProbeOptions) (engine.Options, error) {
 			"outbounds": outbounds,
 			"dns":       dns,
 		},
-		Relay: relay,
+		Relay:       relay,
+		IPv6Allowed: options.IPv6,
 	}
 	if options.Interface != "" {
 		result.Config["route"] = engine.Object{"default_interface": options.Interface}
+		result.NetworkIPv6Check = func(string) bool { return engine.NetworkIPv6ForInterface(options.Interface) }
 	}
 	result.DisableRelayCooldown = true
 	return result, nil

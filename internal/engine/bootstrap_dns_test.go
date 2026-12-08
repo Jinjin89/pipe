@@ -72,6 +72,76 @@ func TestBootstrapDoHFallsBackOnResolverFailure(t *testing.T) {
 	}
 }
 
+func TestBootstrapDoHSkipsIPv6WithoutLiveIPv6(t *testing.T) {
+	resolver := testBootstrapDNS(t,
+		&testDoHTransport{tag: "v6", exchange: func(_ context.Context, _ *mDNS.Msg) (*mDNS.Msg, error) {
+			t.Error("bootstrap queried an IPv6 resolver without live IPv6")
+			return nil, errors.New("unexpected IPv6 query")
+		}},
+		&testDoHTransport{tag: "v4", exchange: func(_ context.Context, q *mDNS.Msg) (*mDNS.Msg, error) {
+			return bootstrapAddressReply(q, "203.0.113.7"), nil
+		}},
+	)
+	resolver.liveIPv6 = func() bool { return false }
+	resolver.ipv6Upstreams = map[string]bool{"v6": true}
+	response, err := resolver.Exchange(t.Context(), new(mDNS.Msg).SetQuestion(bootstrapTestHost, mDNS.TypeA))
+	checkBootstrapAddress(t, response, err, "203.0.113.7")
+}
+
+func TestBootstrapDoHSuppressesCachedAAAAWithoutLiveIPv6(t *testing.T) {
+	var live atomic.Bool
+	var calls atomic.Int32
+	live.Store(true)
+	resolver := testBootstrapDNS(t, &testDoHTransport{tag: "v4", exchange: func(_ context.Context, query *mDNS.Msg) (*mDNS.Msg, error) {
+		calls.Add(1)
+		return bootstrapAddressReply(query, "2408:8000::1"), nil
+	}})
+	resolver.liveIPv6 = live.Load
+	query := new(mDNS.Msg).SetQuestion(bootstrapTestHost, mDNS.TypeAAAA)
+	response, err := resolver.Exchange(t.Context(), query)
+	checkBootstrapAddress(t, response, err, "2408:8000::1")
+	live.Store(false)
+	response, err = resolver.Exchange(t.Context(), query)
+	if err != nil || response == nil || response.Id != query.Id || response.Rcode != mDNS.RcodeSuccess || len(response.Answer) != 0 {
+		t.Fatalf("disabled AAAA lookup returned %v, %v", response, err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("disabled AAAA lookup queried upstream, got %d calls", got)
+	}
+	live.Store(true)
+	response, err = resolver.Exchange(t.Context(), query)
+	checkBootstrapAddress(t, response, err, "2408:8000::1")
+}
+
+func TestBootstrapDoHFiltersIPv6FromCachedAddressReplies(t *testing.T) {
+	var live atomic.Bool
+	live.Store(true)
+	resolver := testBootstrapDNS(t, &testDoHTransport{tag: "v4", exchange: func(_ context.Context, query *mDNS.Msg) (*mDNS.Msg, error) {
+		response := bootstrapAddressReply(query, "203.0.113.7")
+		response.Answer = append(response.Answer, &mDNS.AAAA{
+			Hdr:  mDNS.RR_Header{Name: query.Question[0].Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 60},
+			AAAA: net.ParseIP("2408:8000::1"),
+		})
+		return response, nil
+	}})
+	resolver.liveIPv6 = live.Load
+	query := new(mDNS.Msg).SetQuestion(bootstrapTestHost, mDNS.TypeA)
+	for _, enabled := range []bool{true, false, true} {
+		live.Store(enabled)
+		response, err := resolver.Exchange(t.Context(), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addresses := adapter.DNSResponseAddresses(response)
+		if enabled && len(addresses) != 2 || !enabled && len(addresses) != 1 {
+			t.Fatalf("addresses with IPv6=%v: %v", enabled, addresses)
+		}
+		if !enabled && !addresses[0].Is4() {
+			t.Fatalf("IPv4-only reply contained %v", addresses)
+		}
+	}
+}
+
 func TestBootstrapKeepsLastGoodAddressWhileRefreshing(t *testing.T) {
 	var calls atomic.Int32
 	refreshStarted, refreshRelease := make(chan struct{}), make(chan struct{})
@@ -508,9 +578,12 @@ func bootstrapAddressReply(query *mDNS.Msg, address string) *mDNS.Msg {
 
 func checkBootstrapAddress(t *testing.T, response *mDNS.Msg, err error, want string) {
 	t.Helper()
+	if err != nil || response == nil {
+		t.Fatalf("wanted %s, got response %v, error %v", want, response, err)
+	}
 	addresses := adapter.DNSResponseAddresses(response)
-	if err != nil || len(addresses) != 1 || addresses[0] != netip.MustParseAddr(want) {
-		t.Fatalf("wanted %s, got addresses %v, error %v", want, addresses, err)
+	if len(addresses) != 1 || addresses[0] != netip.MustParseAddr(want) {
+		t.Fatalf("wanted %s, got addresses %v", want, addresses)
 	}
 }
 

@@ -30,9 +30,12 @@ func TestDarwinIPv6DefaultInterfaces(t *testing.T) {
 		message(8, up|unix.RTF_BLACKHOLE, zero, zero),
 		message(9, 0, zero, zero),
 	}
-	got := darwinIPv6DefaultInterfaces(messages)
-	want := map[int]struct{}{2: {}, 3: {}}
+	got := darwinIPv6DefaultInterfaces(messages, 0)
+	want := map[int]struct{}{2: {}}
 	if !maps.Equal(got, want) {
 		t.Fatalf("darwinIPv6DefaultInterfaces() = %v, want %v", got, want)
+	}
+	if got := darwinIPv6DefaultInterfaces(messages, 3); !maps.Equal(got, map[int]struct{}{2: {}, 3: {}}) {
+		t.Fatalf("scoped default on the requested interface was missed: %v", got)
 	}
 }

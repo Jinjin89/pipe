@@ -152,14 +152,23 @@ func Classify(level, msg string) (string, string) {
 
 // Add appends an entry unless it is below the ring's level.
 func (r *Ring) Add(level, source, msg string) {
+	r.AddAt(time.Time{}, level, source, msg)
+}
+
+// AddAt appends an entry with its original timestamp. A zero timestamp uses
+// the ring's clock.
+func (r *Ring) AddAt(at time.Time, level, source, msg string) {
 	level, msg = Classify(level, msg)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if rank(level) > r.min {
 		return
 	}
+	if at.IsZero() {
+		at = r.now()
+	}
 	r.seq++
-	e := Entry{Seq: r.seq, Time: r.now().UTC().Format("2006-01-02T15:04:05.000Z07:00"), Level: level, Source: source, Message: msg}
+	e := Entry{Seq: r.seq, Time: at.UTC().Format("2006-01-02T15:04:05.000Z07:00"), Level: level, Source: source, Message: msg}
 	n := len(r.entries)
 	if r.count < n {
 		r.entries[(r.start+r.count)%n] = e

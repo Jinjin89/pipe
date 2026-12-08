@@ -80,7 +80,7 @@ Download the Linux release and verify it with OpenSSL 3 before installing. Use `
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   cd "$work"
-  version=0.7.9-alpha
+  version=0.7.10-alpha
   arch=amd64
   archive="pipe-linux-$arch.tar.gz"
   release="https://github.com/Jinjin89/pipe/releases/download/v$version"

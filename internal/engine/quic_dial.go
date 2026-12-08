@@ -190,6 +190,8 @@ func (o *fastHysteriaOutbound) InterfaceUpdated(context.Context) {
 	o.client.CloseWithError(E.New("network changed"))
 }
 
+func (o *fastHysteriaOutbound) retire() { _ = o.client.CloseWithError(E.New("tier demoted")) }
+
 func (o *fastHysteriaOutbound) SetKeepIdleConnections(keep bool) {
 	o.client.SetKeepIdleConnections(keep)
 }

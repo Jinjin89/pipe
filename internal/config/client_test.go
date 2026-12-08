@@ -5,12 +5,12 @@ package config
 import (
 	"net/netip"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"pipe/internal/engine"
+	"pipe/internal/failover"
 	"pipe/internal/link"
 )
 
@@ -82,7 +82,7 @@ func TestRelayBootstrapUsesProxyEndpointResolver(t *testing.T) {
 	}
 	bootstrap := clientDNSByTag(compiled)[proxyBootstrapDoH]
 	if !reflect.DeepEqual(bootstrap["hosts"], []string{"relay.example"}) ||
-		!reflect.DeepEqual(bootstrap["upstreams"], []string{domesticDoH, bootstrapBackupDoH}) {
+		!reflect.DeepEqual(bootstrap["upstreams"], []string{bootstrapAliDNSDoH, bootstrapBackupDoH}) {
 		t.Fatalf("bootstrap with an IPv4-only literal origin: %v", bootstrap)
 	}
 	outbounds := clientOutboundsByTag(compiled)
@@ -227,19 +227,22 @@ func TestProxyHostBootstrapUsesDirectDoH(t *testing.T) {
 	bootstrap := servers[proxyBootstrapDoH]
 	if bootstrap["type"] != engine.BootstrapDNSType ||
 		!reflect.DeepEqual(bootstrap["hosts"], []string{"origin.example", "cdn.example"}) ||
-		!reflect.DeepEqual(bootstrap["upstreams"], []string{domesticDoH, bootstrapBackupDoH, domesticDoHIPv6, bootstrapBackupV6}) {
+		!reflect.DeepEqual(bootstrap["upstreams"], []string{bootstrapAliDNSDoH, bootstrapBackupDoH, bootstrapAliDNSV6, bootstrapBackupV6}) {
 		t.Fatalf("unexpected bootstrap transport: %v", bootstrap)
 	}
 	for tag, want := range map[string]string{
-		domesticDoH: "223.5.5.5", bootstrapBackupDoH: "1.1.1.1",
-		domesticDoHIPv6: "2400:3200::1", bootstrapBackupV6: "2606:4700:4700::1111",
+		bootstrapAliDNSDoH: "223.5.5.5", bootstrapBackupDoH: "1.1.1.1",
+		bootstrapAliDNSV6: "2400:3200::1", bootstrapBackupV6: "2606:4700:4700::1111",
 	} {
 		server := servers[tag]
 		if server["type"] != "https" || server["server"] != want || server["detour"] != nil || server["tls"].(engine.Object)["enabled"] != true {
 			t.Fatalf("%s must dial %s directly with TLS: %v", tag, want, server)
 		}
 	}
-	for tag, want := range map[string]string{domesticDoHIPv6: "dns.alidns.com", bootstrapBackupV6: "cloudflare-dns.com"} {
+	for tag, want := range map[string]string{
+		bootstrapAliDNSDoH: "dns.alidns.com", bootstrapAliDNSV6: "dns.alidns.com",
+		bootstrapBackupDoH: "cloudflare-dns.com", bootstrapBackupV6: "cloudflare-dns.com",
+	} {
 		if servers[tag]["tls"].(engine.Object)["server_name"] != want {
 			t.Errorf("%s has the wrong TLS name: %v", tag, servers[tag]["tls"])
 		}
@@ -272,67 +275,39 @@ func TestLANProviderRoutesPrivateNamesAndUsesPlatformMDNS(t *testing.T) {
 	provider := func() []netip.AddrPort { return []netip.AddrPort{netip.MustParseAddrPort("192.168.1.1:53")} }
 	preferences := Defaults()
 	preferences.TUN = true
-	compiled, err := BuildClient(ClientOptions{
+	options := ClientOptions{
 		Preferences: preferences, Profile: &link.Profile{Host: "origin.example"},
 		TUNIPv6: true, LANDNSServers: provider,
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	if compiled.LANDNSServers == nil {
-		t.Fatal("engine options dropped the LAN DNS provider")
-	}
-	servers := clientDNSByTag(compiled)
-	if servers[privateLocalDNS]["type"] != engine.LANDNSType {
-		t.Fatalf("private DNS transports: %v", servers)
-	}
-	rules := compiled.Config["dns"].(engine.Object)["rules"].([]engine.Object)
-	private := privateDomains()
-	private["server"] = privateLocalDNS
-	if runtime.GOOS == "darwin" {
-		if servers["local-mdns"]["type"] != "local" {
-			t.Fatalf("macOS .local queries must use mDNSResponder: %v", servers)
-		}
-		want := []engine.Object{{"domain_suffix": "local", "server": "local-mdns"}, private}
-		found := false
-		for i := 0; i+1 < len(rules); i++ {
-			if reflect.DeepEqual(rules[i:i+2], want) {
-				found = true
-				break
+	for _, goos := range []string{"darwin", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			compiled, err := buildClientForOS(options, goos)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		if !found {
-			t.Fatalf("expected .local mDNS before private LAN DNS rule: %v", rules)
-		}
-	} else {
-		if servers["local-mdns"] != nil {
-			t.Fatalf("platform without macOS mDNS must not use local DNS: %v", servers["local-mdns"])
-		}
-		if !slices.ContainsFunc(rules, func(rule engine.Object) bool { return reflect.DeepEqual(rule, private) }) {
-			t.Fatalf("private names were not routed to LAN DNS: %v", rules)
-		}
-	}
-}
-
-func TestMacTUNMixedLocalNamesResolveThroughMDNS(t *testing.T) {
-	config := clientRouteForOS(ClientOptions{
-		LANDNSServers: func() []netip.AddrPort { return []netip.AddrPort{netip.MustParseAddrPort("192.168.1.1:53")} },
-	}, "darwin")
-	rules := config["rules"].([]engine.Object)
-	resolve := engine.Object{"domain_suffix": "local", "server": "local-mdns", "action": "resolve"}
-	private := privateDomains()
-	private["outbound"] = "lan"
-	resolveAt, privateAt := -1, -1
-	for i, rule := range rules {
-		if reflect.DeepEqual(rule, resolve) {
-			resolveAt = i
-		}
-		if reflect.DeepEqual(rule, private) {
-			privateAt = i
-		}
-	}
-	if resolveAt < 0 || privateAt < 0 || resolveAt >= privateAt {
-		t.Fatalf(".local must resolve through mDNS before LAN routing: %v", rules)
+			servers, outbounds := clientDNSByTag(compiled), clientOutboundsByTag(compiled)
+			if compiled.LANDNSServers == nil || servers[privateLocalDNS]["type"] != engine.LANDNSType {
+				t.Fatal("engine options dropped the LAN DNS provider")
+			}
+			privateDNS, privateRoute := privateDomains(), privateDomains()
+			privateDNS["server"], privateRoute["outbound"] = privateLocalDNS, "lan"
+			wantDNS, wantRoute := []engine.Object{privateDNS}, []engine.Object{privateRoute}
+			if goos == "darwin" {
+				wantOutbound := engine.Object{"type": "direct", "tag": lanMDNS, "domain_resolver": engine.Object{"server": localMDNS}}
+				if servers[localMDNS]["type"] != "local" || !reflect.DeepEqual(outbounds[lanMDNS], wantOutbound) {
+					t.Fatalf("Darwin mDNS server %v, outbound %v", servers[localMDNS], outbounds[lanMDNS])
+				}
+				wantDNS = append([]engine.Object{{"domain_suffix": "local", "server": localMDNS}}, wantDNS...)
+				wantRoute = append([]engine.Object{{"domain_suffix": "local", "outbound": lanMDNS}}, wantRoute...)
+			} else if servers[localMDNS] != nil || outbounds[lanMDNS] != nil {
+				t.Fatal("Darwin mDNS options were emitted on Linux")
+			}
+			dns := compiled.Config["dns"].(engine.Object)["rules"].([]engine.Object)
+			route := compiled.Config["route"].(engine.Object)["rules"].([]engine.Object)
+			if !reflect.DeepEqual(dns[:len(wantDNS)], wantDNS) || !reflect.DeepEqual(route[3:3+len(wantRoute)], wantRoute) {
+				t.Fatalf("unexpected LAN precedence in DNS %v and route %v", dns, route)
+			}
+		})
 	}
 }
 
@@ -353,7 +328,7 @@ func TestProxyBootstrapBypassesLiteralAddresses(t *testing.T) {
 				t.Fatal(err)
 			}
 			servers, outbounds := clientDNSByTag(options), clientOutboundsByTag(options)
-			if servers[proxyBootstrapDoH] != nil || servers[bootstrapBackupDoH] != nil {
+			if servers[proxyBootstrapDoH] != nil || servers[bootstrapAliDNSDoH] != nil || servers[bootstrapBackupDoH] != nil {
 				t.Fatal("literal endpoints should not need bootstrap DNS transports")
 			}
 			for tag, ip := range map[string]string{"fast": test.originIP, "stealth": test.originIP, "rescue": test.cdnIP} {
@@ -697,80 +672,124 @@ func TestIPv4OnlyDNSStripsIPv6HintsAndOmitsIPv6Bootstrap(t *testing.T) {
 	if dns["strategy"] != "ipv4_only" {
 		t.Fatalf("IPv4-only DNS must strip IPv6 hints, got %v", dns["strategy"])
 	}
-	if servers[domesticDoHIPv6] != nil || servers[bootstrapBackupV6] != nil ||
-		!reflect.DeepEqual(bootstrap["upstreams"], []string{domesticDoH, bootstrapBackupDoH}) {
+	if servers[bootstrapAliDNSV6] != nil || servers[bootstrapBackupV6] != nil ||
+		!reflect.DeepEqual(bootstrap["upstreams"], []string{bootstrapAliDNSDoH, bootstrapBackupDoH}) {
 		t.Fatalf("IPv4-only config included IPv6 bootstrap upstreams: %v", servers)
 	}
 }
 
-// A route that reaches a CIDR rule needs a tunneled lookup before that rule
-// can decide whether the connection goes direct.
-func TestTUNResolvesNamesForIPRules(t *testing.T) {
-	for _, ipRule := range []bool{false, true} {
-		prefs := Defaults()
-		prefs.TUN = true
-		prefs.Rules = []Rule{
-			{Field: "domain_suffix", Match: "first.example", Action: "proxy"},
-			{Field: "domain_suffix", Match: "home.example", Action: "direct"},
-		}
-		if ipRule {
-			prefs.Rules = append(prefs.Rules, Rule{Field: "ip_cidr", Match: "192.0.2.0/24", Action: "block"})
-		}
-		compiled, err := BuildClient(ClientOptions{Preferences: prefs, Profile: &link.Profile{Host: "origin.example"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		route := compiled.Config["route"].(engine.Object)["rules"].([]engine.Object)
-		var resolves []engine.Object
-		firstAt, resolveAt := -1, -1
-		for i, r := range route {
-			if r["action"] == "resolve" && r["domain"] == nil { // test hosts have their own
-				resolves = append(resolves, r)
-				resolveAt = i
+func TestClientCIDRRulesMatchLiteralIPFamiliesInOrder(t *testing.T) {
+	rules := []Rule{
+		{Field: "ip_cidr", Match: "192.0.2.0/24", Action: "block"},
+		{Field: "domain_suffix", Match: "home.example", Action: "direct"},
+		{Field: "ip_cidr", Match: "2001:db8::/32", Action: "direct"},
+		{Field: "domain_suffix", Match: "remote.example", Action: "proxy"},
+	}
+	want := []engine.Object{
+		{"type": "logical", "mode": "and", "outbound": "block", "rules": []engine.Object{{"ip_version": 4}, {"ip_cidr": "192.0.2.0/24"}}},
+		{"domain_suffix": "home.example", "outbound": "direct"},
+		{"type": "logical", "mode": "and", "outbound": "direct", "rules": []engine.Object{{"ip_version": 6}, {"ip_cidr": "2001:db8::/32"}}},
+		{"domain_suffix": "remote.example", "outbound": "proxy"},
+	}
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, mode := range []string{Smart, Global, Direct} {
+			for _, inbound := range []string{"proxy", "tun"} {
+				t.Run(goos+"/"+mode+"/"+inbound, func(t *testing.T) {
+					compiled, err := buildClientForOS(ClientOptions{
+						Preferences: Preferences{Mode: mode, TUN: inbound == "tun", IPv6: true, Rules: rules},
+						Profile:     &link.Profile{Host: "origin.example"}, SystemProxy: inbound == "proxy",
+						LANDNSServers: func() []netip.AddrPort { return nil },
+					}, goos)
+					if err != nil {
+						t.Fatal(err)
+					}
+					route := compiled.Config["route"].(engine.Object)["rules"].([]engine.Object)
+					if slices.ContainsFunc(route, func(rule engine.Object) bool { return rule["action"] == "resolve" }) {
+						t.Fatalf("production routing includes DNS resolution: %v", route)
+					}
+					lan := slices.IndexFunc(route, func(rule engine.Object) bool { return rule["ip_is_private"] == true })
+					if lan < 0 || len(route) < lan+1+len(want) || !reflect.DeepEqual(route[lan+1:lan+1+len(want)], want) {
+						t.Fatalf("user rules after LAN = %v, want %v", route, want)
+					}
+				})
 			}
-			if r["domain_suffix"] == "first.example" {
-				firstAt = i
-			}
-		}
-		if !ipRule {
-			if len(resolves) != 0 {
-				t.Fatalf("lookups without IP rules: %v", resolves)
-			}
-			continue
-		}
-		if len(resolves) != 1 || resolveAt < firstAt {
-			t.Fatalf("resolve rules %v at %d, first user rule at %d", resolves, resolveAt, firstAt)
-		}
-		if resolves[0]["server"] != "proxy-doh" || resolves[0]["rules"] != nil || resolves[0]["strategy"] != "prefer_ipv4" {
-			t.Fatalf("resolve rules %v", resolves)
 		}
 	}
 }
 
-func TestDNSResolverFollowsCIDRRuleOrder(t *testing.T) {
-	direct := Rule{Field: "domain_suffix", Match: "home.example", Action: "direct"}
-	cidr := Rule{Field: "ip_cidr", Match: "192.0.2.0/24", Action: "proxy"}
+func TestDNSIgnoresCIDRRulesAndKeepsDomainOrder(t *testing.T) {
+	domains := []Rule{
+		{Field: "domain", Match: "blocked.home.example", Action: "block"},
+		{Field: "domain_suffix", Match: "home.example", Action: "direct"},
+		{Field: "domain_suffix", Match: "remote.example", Action: "proxy"},
+	}
+	options := ClientOptions{Preferences: Defaults(), Profile: &link.Profile{Host: "origin.example"}}
+	options.TUN, options.Rules = true, domains
+	withoutCIDRs, err := BuildClient(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.Rules = []Rule{
+		{Field: "ip_cidr", Match: "192.0.2.0/24", Action: "block"}, domains[0], domains[1],
+		{Field: "ip_cidr", Match: "2001:db8::/32", Action: "direct"}, domains[2],
+	}
+	withCIDRs, err := BuildClient(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := withCIDRs.Config["dns"], withoutCIDRs.Config["dns"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("CIDRs changed DNS options: got %v, want %v", got, want)
+	}
+}
+
+func TestClientDoHTransportOptions(t *testing.T) {
 	for _, tc := range []struct {
-		rules []Rule
-		want  string
+		name, initial string
+		tier          failover.Tier
+		ipv6          bool
 	}{
-		{[]Rule{direct, cidr}, domesticDoH},
-		{[]Rule{cidr, direct}, "proxy-doh"},
+		{name: "default", initial: "fast"},
+		{name: "auto", tier: failover.Auto, initial: "fast", ipv6: true},
+		{name: "fast", tier: failover.Fast, initial: "fast"},
+		{name: "stealth", tier: failover.Stealth, initial: "stealth", ipv6: true},
+		{name: "rescue", tier: failover.Rescue, initial: "rescue", ipv6: true},
 	} {
-		prefs := Defaults()
-		prefs.TUN, prefs.Rules = true, tc.rules
-		dns := clientDNS(ClientOptions{Preferences: prefs, Profile: &link.Profile{Host: "origin.example"}}, engine.Relay{})
-		for _, rule := range dns["rules"].([]engine.Object) {
-			// A TXT query can match the named rule or a catch-all server.
-			switch rule["server"] {
-			case domesticDoH, "proxy-doh":
-				if rule["server"] != tc.want {
-					t.Fatalf("rules %v picked %s for TXT, want %s", tc.rules, rule["server"], tc.want)
-				}
-				goto next
+		t.Run(tc.name, func(t *testing.T) {
+			const caFile = "test-ca.pem"
+			compiled, err := BuildClient(ClientOptions{
+				Preferences: Preferences{Mode: Smart, IPv6: tc.ipv6},
+				Profile:     &link.Profile{Host: "origin.example", CDN: "cdn.example"}, Tier: tc.tier, TestCAFile: caFile,
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		t.Fatalf("rules %v had no eligible resolver", tc.rules)
-	next:
+			servers, outbounds := clientDNSByTag(compiled), clientOutboundsByTag(compiled)
+			wantDomestic := engine.Object{
+				"type": engine.DomesticDNSType, "tag": domesticDoH, "servers": []string{"223.5.5.5", "223.6.6.6"},
+				"server_name": "dns.alidns.com", "certificate_path": caFile,
+			}
+			wantResolver := engine.Object{"server": domesticDoH}
+			if tc.ipv6 {
+				wantDomestic["servers_v6"] = []string{"2400:3200::1", "2400:3200:baba::1"}
+			} else {
+				wantResolver["strategy"] = "ipv4_only"
+			}
+			wantProxy := engine.Object{
+				"type": engine.ProxyDNSType, "tag": "proxy-doh", "server": "1.1.1.1",
+				"server_name": "cloudflare-dns.com", "initial_tier": tc.initial, "certificate_path": caFile,
+			}
+			if got := servers[domesticDoH]; !reflect.DeepEqual(got, wantDomestic) {
+				t.Fatalf("domestic DoH = %v, want %v", got, wantDomestic)
+			}
+			if got := servers["proxy-doh"]; !reflect.DeepEqual(got, wantProxy) || outbounds["proxy"]["default"] != tc.initial {
+				t.Fatalf("proxy DoH = %v, selector = %v, want DoH %v and tier %s", got, outbounds["proxy"], wantProxy, tc.initial)
+			}
+			route := compiled.Config["route"].(engine.Object)
+			if compiled.IPv6Allowed != tc.ipv6 || !reflect.DeepEqual(route["default_domain_resolver"], wantResolver) ||
+				!reflect.DeepEqual(outbounds["direct"]["domain_resolver"], wantResolver) {
+				t.Fatalf("IPv6 %t, default resolver %v, direct resolver %v, want IPv6 %t and %v", compiled.IPv6Allowed,
+					route["default_domain_resolver"], outbounds["direct"]["domain_resolver"], tc.ipv6, wantResolver)
+			}
+		})
 	}
 }

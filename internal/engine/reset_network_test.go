@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mDNS "github.com/miekg/dns"
@@ -131,12 +132,16 @@ func TestInstanceResetNetworkForSleep(t *testing.T) {
 			if test.wantReset {
 				wantGeneration = 1
 			}
-			if instance.relay.generation != wantGeneration || bootstrap.generation != wantGeneration || lan.generation != wantGeneration {
-				t.Fatalf("generations after wake: relay=%d bootstrap=%d LAN=%d, want %d", instance.relay.generation, bootstrap.generation, lan.generation, wantGeneration)
+			wantRelayGeneration := wantGeneration
+			if test.iface != nil {
+				wantRelayGeneration++
+			}
+			if instance.relay.generation != wantRelayGeneration || bootstrap.generation != wantGeneration || lan.generation != wantGeneration {
+				t.Fatalf("generations after wake: relay=%d bootstrap=%d LAN=%d, want relay=%d bootstrap/LAN=%d", instance.relay.generation, bootstrap.generation, lan.generation, wantRelayGeneration, wantGeneration)
 			}
 			if !test.wantReset {
 				instance.ResetNetwork()
-				if instance.relay.generation != 1 || bootstrap.generation != 1 || lan.generation != 1 {
+				if instance.relay.generation != wantRelayGeneration+1 || bootstrap.generation != 1 || lan.generation != 1 {
 					t.Fatal("recent native reset suppressed an unconditional reset")
 				}
 			}
@@ -154,7 +159,7 @@ func TestInstanceResetNetworkClearsReverseMapping(t *testing.T) {
 	const host, fakeHost = "cached.example", "proxied.example"
 	const slept = 10 * time.Second
 	address := netip.MustParseAddr("192.0.2.80")
-	for _, reset := range []string{"explicit", "wake", "native"} {
+	for _, reset := range []string{"explicit", "wake", "native", "tier"} {
 		t.Run(reset, func(t *testing.T) {
 			fakeIP := &FakeIP{}
 			t.Cleanup(func() { _ = fakeIP.Close() })
@@ -163,6 +168,11 @@ func TestInstanceResetNetworkClearsReverseMapping(t *testing.T) {
 				FakeIP: fakeIP,
 				Config: Object{
 					"log": Object{"disabled": true},
+					"outbounds": []Object{
+						{"type": "direct", "tag": "fast"},
+						{"type": "direct", "tag": "stealth"},
+						{"type": "selector", "tag": "proxy", "outbounds": []string{"fast", "stealth"}, "default": "fast"},
+					},
 					"dns": Object{
 						"servers": []Object{
 							{"type": "hosts", "tag": TestHostsTag, "predefined": map[string]netip.Addr{host: address}},
@@ -215,6 +225,16 @@ func TestInstanceResetNetworkClearsReverseMapping(t *testing.T) {
 					t.Fatal("missing default interface cleared the DNS reverse mapping")
 				}
 				nativeUpdate(&control.Interface{Name: "en0", Index: 4}, 0)
+			case "tier":
+				if err := instance.SelectTier("fast"); err != nil {
+					t.Fatal(err)
+				}
+				if name, ok := router.LookupReverseMapping(address); !ok || name != host {
+					t.Fatal("re-selecting the current tier cleared the DNS reverse mapping")
+				}
+				if err := instance.SelectTier("stealth"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if name, ok := router.LookupReverseMapping(address); ok || name != "" {
 				t.Fatalf("DNS reverse mapping after reset = (%q, %t), want empty", name, ok)
@@ -236,6 +256,31 @@ func TestInstanceResetNetworkClearsReverseMapping(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDebouncedPreSleepInterfaceUpdatePreservesRawTimestamp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rawTime = time.Minute
+		const slept = 10 * time.Second
+		instance, bootstrap, _ := newResetNetworkTestInstance(t, t.Context())
+		nativeUpdate := instance.vpn.monitor.callbacks.Front().Value
+		now := uint64(rawTime)
+		instance.continuousNs = func() uint64 { return now }
+		if err := instance.Start(); err != nil {
+			t.Fatal(err)
+		}
+		instance.events.start(testUplink("en0", 1, "192.0.2.1/24"))
+		nativeUpdate(testUplink("en0", 1, "192.0.2.2/24"), 0)
+		now = uint64(rawTime + slept + time.Second)
+		time.Sleep(addressChangeDebounce)
+		synctest.Wait()
+		if got := instance.lastNativeReset.Load(); got != uint64(rawTime) {
+			t.Fatalf("debounced event stamped %v, want %v", time.Duration(got), rawTime)
+		}
+		if !instance.ResetNetworkForSleep(slept) || bootstrap.generation != 1 {
+			t.Fatal("debounced pre-sleep update suppressed the wake reset")
+		}
+	})
 }
 
 func newResetNetworkTestInstance(t *testing.T, ctx context.Context) (*Instance, *bootstrapDNS, *lanDNS) {

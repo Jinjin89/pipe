@@ -10,7 +10,7 @@ import (
 
 // expectedRefusals are Pipe's own deliberate, instant refusals. sing-box logs
 // every failed connection as an error, so these are demoted to debug.
-var expectedRefusals = []string{errQUICDisabled.Error()}
+var expectedRefusals = []string{errQUICDisabled.Error(), errDirectIPv6Unavailable.Error()}
 
 // levelWriter drops messages less severe than the configured level, because
 // sing-box hands platform writers every level.

@@ -22,8 +22,12 @@ const (
 	domesticDoH        = "domestic-doh"
 	domesticDoHIPv6    = "domestic-doh-v6"
 	proxyBootstrapDoH  = "proxy-bootstrap-doh"
+	bootstrapAliDNSDoH = "bootstrap-alidns-doh"
+	bootstrapAliDNSV6  = "bootstrap-alidns-doh-v6"
 	bootstrapBackupDoH = "bootstrap-backup-doh"
 	bootstrapBackupV6  = "bootstrap-backup-doh-v6"
+	localMDNS          = "local-mdns"
+	lanMDNS            = "lan-mdns"
 	// The pinned uTLS Chrome profile uses Chrome 133.
 	chromeDesktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
 )
@@ -53,6 +57,10 @@ type ClientOptions struct {
 }
 
 func BuildClient(options ClientOptions) (engine.Options, error) {
+	return buildClientForOS(options, runtime.GOOS)
+}
+
+func buildClientForOS(options ClientOptions, goos string) (engine.Options, error) {
 	var result engine.Options
 	if !ValidMode(options.Mode) {
 		return result, errors.New("mode must be smart, global or direct")
@@ -63,7 +71,7 @@ func BuildClient(options ClientOptions) (engine.Options, error) {
 	var inbound engine.Object
 	var extra []engine.Object
 	if options.TUN {
-		inbound = tunInboundForOS(options, runtime.GOOS)
+		inbound = tunInboundForOS(options, goos)
 	}
 	if !options.TUN || (options.TUNListen && !options.Mobile) {
 		if options.Listen == "" {
@@ -107,6 +115,9 @@ func BuildClient(options ClientOptions) (engine.Options, error) {
 		{"type": "direct", "tag": "lan", "domain_resolver": resolver(privateLocalDNS, options.IPv6)},
 		{"type": "block", "tag": "block"},
 	}
+	if options.LANDNSServers != nil && goos == "darwin" {
+		outbounds = append(outbounds, engine.Object{"type": "direct", "tag": lanMDNS, "domain_resolver": resolver(localMDNS, options.IPv6)})
+	}
 	var relay engine.Relay
 	if options.Profile != nil {
 		tiers, compiledRelay, err := tierOutbounds(options)
@@ -129,9 +140,10 @@ func BuildClient(options ClientOptions) (engine.Options, error) {
 		"log":       engine.Object{"level": logLevel, "output": "stderr"},
 		"inbounds":  append([]engine.Object{inbound}, extra...),
 		"outbounds": outbounds,
-		"dns":       clientDNS(options, relay),
-		"route":     clientRoute(options),
+		"dns":       clientDNS(options, relay, goos),
+		"route":     clientRouteForOS(options, goos),
 	}
+	result.IPv6Allowed = options.IPv6
 	result.LANDNSServers = options.LANDNSServers
 	result.Relay = relay
 	result.RuleSets = []string{"geosite-private", "geosite-cn"}
@@ -252,12 +264,16 @@ func proxySelector(tiers []engine.Object, tier failover.Tier) engine.Object {
 	for _, outbound := range tiers {
 		available = append(available, outbound["tag"].(string))
 	}
-	if tier == failover.Auto {
-		tier = failover.Fast
-	}
 	return engine.Object{
-		"type": "selector", "tag": "proxy", "outbounds": available, "default": tier, "interrupt_exist_connections": false,
+		"type": "selector", "tag": "proxy", "outbounds": available, "default": initialProxyTier(tier), "interrupt_exist_connections": false,
 	}
+}
+
+func initialProxyTier(tier failover.Tier) string {
+	if tier == failover.Auto {
+		return string(failover.Fast)
+	}
+	return string(tier)
 }
 
 func relayForProfile(code Relay, profile link.Profile) (engine.Relay, error) {
@@ -346,10 +362,6 @@ func smartProxyGoogleDomains() engine.Object {
 	}
 }
 
-func clientRoute(options ClientOptions) engine.Object {
-	return clientRouteForOS(options, runtime.GOOS)
-}
-
 func clientRouteForOS(options ClientOptions, goos string) engine.Object {
 	rules := []engine.Object{{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}, {"port": 53, "action": "hijack-dns"}}
 	if len(options.TestHosts) != 0 {
@@ -359,19 +371,23 @@ func clientRouteForOS(options ClientOptions, goos string) engine.Object {
 		rules = append(rules, resolve)
 	}
 	if options.LANDNSServers != nil && goos == "darwin" {
-		rules = append(rules, engine.Object{"domain_suffix": "local", "server": "local-mdns", "action": "resolve"})
+		rules = append(rules, engine.Object{"domain_suffix": "local", "outbound": lanMDNS})
 	}
 	// LAN is always direct, ahead of user rules.
 	private := privateDomains()
 	private["outbound"] = "lan"
 	rules = append(rules, private, engine.Object{"ip_is_private": true, "outbound": "lan"})
-	firstIP := slices.IndexFunc(options.Rules, func(r Rule) bool { return r.Field == "ip_cidr" })
-	for i, r := range options.Rules {
-		if i == firstIP && options.TUN && options.Profile != nil {
-			// An earlier matching rule has already routed the connection. A
-			// later direct rule cannot authorize this lookup while CIDR routing
-			// is still undecided. Include IPv6-only destinations for the proxy.
-			rules = append(rules, engine.Object{"server": "proxy-doh", "action": "resolve", "strategy": "prefer_ipv4"})
+	for _, r := range options.Rules {
+		if r.Field == "ip_cidr" {
+			version := 4
+			if prefix, err := netip.ParsePrefix(r.Match); err == nil && prefix.Addr().Is6() {
+				version = 6
+			}
+			rules = append(rules, engine.Object{
+				"type": "logical", "mode": "and", "outbound": r.Action,
+				"rules": []engine.Object{{"ip_version": version}, {"ip_cidr": r.Match}},
+			})
+			continue
 		}
 		rules = append(rules, engine.Object{r.Field: r.Match, "outbound": r.Action})
 	}
@@ -399,28 +415,38 @@ func clientRouteForOS(options ClientOptions, goos string) engine.Object {
 	}
 }
 
-func clientDNS(options ClientOptions, relay engine.Relay) engine.Object {
+func clientDNS(options ClientOptions, relay engine.Relay, goos string) engine.Object {
 	privateType := "local"
 	if options.LANDNSServers != nil {
 		privateType = engine.LANDNSType
 	}
-	servers := []engine.Object{
-		{"type": privateType, "tag": privateLocalDNS},
-		domesticDNS(false),
-	}
-	if options.LANDNSServers != nil && runtime.GOOS == "darwin" {
-		servers = append(servers, engine.Object{"type": "local", "tag": "local-mdns"})
+	domestic := engine.Object{
+		"type": engine.DomesticDNSType, "tag": domesticDoH,
+		"servers": []string{"223.5.5.5", "223.6.6.6"}, "server_name": "dns.alidns.com",
 	}
 	if options.IPv6 {
-		servers = append(servers, domesticDNS(true))
+		domestic["servers_v6"] = []string{"2400:3200::1", "2400:3200:baba::1"}
+	}
+	if options.TestCAFile != "" {
+		domestic["certificate_path"] = options.TestCAFile
+	}
+	servers := []engine.Object{{"type": privateType, "tag": privateLocalDNS}, domestic}
+	useMDNS := options.LANDNSServers != nil && goos == "darwin"
+	if useMDNS {
+		servers = append(servers, engine.Object{"type": "local", "tag": localMDNS})
 	}
 	if len(options.TestHosts) != 0 {
 		servers = append(servers, engine.Object{"type": "hosts", "tag": engine.TestHostsTag, "predefined": options.TestHosts})
 	}
 	if options.Profile != nil {
-		servers = append(servers, engine.Object{
-			"type": "https", "tag": "proxy-doh", "server": "1.1.1.1", "detour": "proxy", "tls": clientTLS("cloudflare-dns.com", ""),
-		})
+		proxy := engine.Object{
+			"type": engine.ProxyDNSType, "tag": "proxy-doh", "server": "1.1.1.1",
+			"server_name": "cloudflare-dns.com", "initial_tier": initialProxyTier(options.Tier),
+		}
+		if options.TestCAFile != "" {
+			proxy["certificate_path"] = options.TestCAFile
+		}
+		servers = append(servers, proxy)
 	}
 	servers = append(servers, proxyBootstrapServers(options, relay)...)
 	final := "proxy-doh"
@@ -431,10 +457,10 @@ func clientDNS(options ClientOptions, relay engine.Relay) engine.Object {
 	if !options.IPv6 {
 		rules = append(rules, engine.Object{"query_type": "AAAA", "action": "predefined", "rcode": "NOERROR"})
 	}
-	if options.LANDNSServers != nil && runtime.GOOS == "darwin" {
+	if useMDNS {
 		// mDNSResponder must handle .local multicast while private unicast names
 		// use the physical network's DNS servers.
-		rules = append(rules, engine.Object{"domain_suffix": "local", "server": "local-mdns"})
+		rules = append(rules, engine.Object{"domain_suffix": "local", "server": localMDNS})
 	}
 	private := privateDomains()
 	private["server"] = privateLocalDNS
@@ -445,17 +471,8 @@ func clientDNS(options ClientOptions, relay engine.Relay) engine.Object {
 			"type": "fakeip", "tag": "fake-ip", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18",
 		})
 	}
-	undecidedCIDR := false
 	for _, rule := range options.Rules {
 		if rule.Field == "ip_cidr" {
-			if options.Profile != nil {
-				// DNS has no connection destination to compare to this CIDR.
-				// Fake addresses and hints still take their usual path. Send
-				// every remaining query through the tunnel until routing can
-				// decide, including queries that never return an address.
-				undecidedCIDR = true
-				break
-			}
 			continue
 		}
 		match := engine.Object{rule.Field: rule.Match}
@@ -482,9 +499,7 @@ func clientDNS(options ClientOptions, relay engine.Relay) engine.Object {
 	if useFake {
 		rules = append(rules, fakeIPRule(nil), fakeIPHintRule(nil))
 	}
-	if undecidedCIDR {
-		rules = append(rules, engine.Object{"server": "proxy-doh"})
-	} else if options.Mode == Smart {
+	if options.Mode == Smart {
 		if options.Profile != nil {
 			google := smartProxyGoogleDomains()
 			google["server"] = "proxy-doh"
@@ -504,7 +519,11 @@ func domesticDNS(ipv6 bool) engine.Object {
 	if ipv6 {
 		tag, address = domesticDoHIPv6, "2400:3200::1"
 	}
-	return engine.Object{"type": "https", "tag": tag, "server": address, "tls": clientTLS("dns.alidns.com", "")}
+	return nativeDoH(tag, address, "dns.alidns.com")
+}
+
+func nativeDoH(tag, address, serverName string) engine.Object {
+	return engine.Object{"type": "https", "tag": tag, "server": address, "tls": clientTLS(serverName, "")}
 }
 
 func proxyBootstrapServers(options ClientOptions, relay engine.Relay) []engine.Object {
@@ -512,15 +531,22 @@ func proxyBootstrapServers(options ClientOptions, relay engine.Relay) []engine.O
 	if len(hosts) == 0 {
 		return nil
 	}
-	servers := []engine.Object{
-		{"type": "https", "tag": bootstrapBackupDoH, "server": "1.1.1.1", "tls": clientTLS("cloudflare-dns.com", "")},
+	// BuildProbe already defines native AliDNS transports as its defaults.
+	// A client has a separate domestic transport, so give bootstrap its own.
+	primaryV4, primaryV6 := domesticDoH, domesticDoHIPv6
+	var servers []engine.Object
+	if options.Mode != "" {
+		primaryV4, primaryV6 = bootstrapAliDNSDoH, bootstrapAliDNSV6
+		servers = append(servers, nativeDoH(primaryV4, "223.5.5.5", "dns.alidns.com"))
+		if options.IPv6 {
+			servers = append(servers, nativeDoH(primaryV6, "2400:3200::1", "dns.alidns.com"))
+		}
 	}
-	upstreams := []string{domesticDoH, bootstrapBackupDoH}
+	servers = append(servers, nativeDoH(bootstrapBackupDoH, "1.1.1.1", "cloudflare-dns.com"))
+	upstreams := []string{primaryV4, bootstrapBackupDoH}
 	if options.IPv6 {
-		servers = append(servers, engine.Object{
-			"type": "https", "tag": bootstrapBackupV6, "server": "2606:4700:4700::1111", "tls": clientTLS("cloudflare-dns.com", ""),
-		})
-		upstreams = append(upstreams, domesticDoHIPv6, bootstrapBackupV6)
+		servers = append(servers, nativeDoH(bootstrapBackupV6, "2606:4700:4700::1111", "cloudflare-dns.com"))
+		upstreams = append(upstreams, primaryV6, bootstrapBackupV6)
 	}
 	return append(servers, engine.Object{"type": engine.BootstrapDNSType, "tag": proxyBootstrapDoH, "hosts": hosts, "upstreams": upstreams})
 }

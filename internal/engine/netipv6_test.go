@@ -35,7 +35,7 @@ func TestNetworkIPv6(t *testing.T) {
 	}{
 		{
 			name: "ULA with default route", routes: []int{1},
-			addresses: [][]string{{"fd12:3456::1"}}, want: true,
+			addresses: [][]string{{"fd12:3456::1"}},
 		},
 		{
 			name: "public address with default route", routes: []int{1},
@@ -59,7 +59,7 @@ func TestNetworkIPv6(t *testing.T) {
 		},
 		{
 			name: "non-Pipe default route alongside Pipe TUN", routes: []int{1, 2},
-			addresses: [][]string{{"fdfe:dcba:9876::1"}, {"fd12:3456::1"}}, want: true,
+			addresses: [][]string{{"fdfe:dcba:9876::1"}, {"2408:8000::1"}}, want: true,
 		},
 		{
 			name: "legacy tunnels", routes: []int{1},
@@ -101,7 +101,7 @@ func TestNetworkIPv6(t *testing.T) {
 				}
 				return addresses, nil
 			}
-			if got := networkIPv6(routes, test.routeErr, listInterfaces, listAddrs); got != test.want {
+			if got := networkIPv6("", routes, test.routeErr, listInterfaces, listAddrs); got != test.want {
 				t.Fatalf("networkIPv6() = %t, want %t", got, test.want)
 			}
 		})
@@ -110,4 +110,23 @@ func TestNetworkIPv6(t *testing.T) {
 
 func TestNetworkIPv6ReadsLocalState(t *testing.T) {
 	NetworkIPv6()
+}
+
+func TestNetworkIPv6ChecksOnlyNamedInterface(t *testing.T) {
+	interfaces := func() ([]net.Interface, error) {
+		return []net.Interface{{Index: 1, Name: "en0", Flags: net.FlagUp}, {Index: 7, Name: "en7", Flags: net.FlagUp}}, nil
+	}
+	addresses := func(iface *net.Interface) ([]net.Addr, error) {
+		ip := net.ParseIP("fd00::1")
+		if iface.Name == "en7" {
+			ip = net.ParseIP("2408:8000::1")
+		}
+		return []net.Addr{&net.IPNet{IP: ip}}, nil
+	}
+	routes := map[int]struct{}{1: {}, 7: {}}
+	for name, want := range map[string]bool{"en0": false, "en7": true, "": true} {
+		if got := networkIPv6(name, routes, nil, interfaces, addresses); got != want {
+			t.Errorf("IPv6 on %q = %v, want %v", name, got, want)
+		}
+	}
 }

@@ -20,6 +20,43 @@ import (
 	"pipe/internal/sysdns"
 )
 
+type dnsSuppressionSession struct {
+	*fakeSession
+	suppress func(time.Duration)
+}
+
+func (s *dnsSuppressionSession) SuppressSelfDNSChange(d time.Duration) { s.suppress(d) }
+
+func TestHelperSuppressesSelfDNSChangesAroundSet(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		setErr error
+		want   []string
+	}{
+		{"success", nil, []string{"suppress", "set", "suppress"}},
+		{"failure", errors.New("DNS update failed"), []string{"suppress", "set"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			ses := &dnsSuppressionSession{fakeSession: &fakeSession{}, suppress: func(d time.Duration) {
+				if d != 3*time.Second {
+					t.Errorf("suppression duration = %s, want 3s", d)
+				}
+				calls = append(calls, "suppress")
+			}}
+			dns := &fakeSystemDNS{onSet: func() error {
+				calls = append(calls, "set")
+				return tc.setErr
+			}}
+			s := &server{opts: ServeOptions{Session: ses, DNS: dns}}
+			s.dnsTUN.Store(true)
+			if err := s.applyDNSForEpoch(s.currentDNSEpoch()); !errors.Is(err, tc.setErr) || !slices.Equal(calls, tc.want) {
+				t.Fatalf("DNS result = %v, calls = %v, want %v and %v", err, calls, tc.setErr, tc.want)
+			}
+		})
+	}
+}
+
 func TestHelperShutdownRemovesOnlyItsSocket(t *testing.T) {
 	for _, test := range []struct {
 		name    string

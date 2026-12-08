@@ -6,6 +6,6 @@ package engine
 
 import "errors"
 
-func ipv6DefaultInterfaces() (map[int]struct{}, error) {
+func ipv6DefaultInterfaces(_ string) (map[int]struct{}, error) {
 	return nil, errors.ErrUnsupported
 }

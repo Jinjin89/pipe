@@ -925,6 +925,11 @@ func (s *server) applyDNSForEpochWithCancel(fgCtx context.Context, epoch uint64)
 			return &dnsError{err: context.Canceled}
 		}
 	}
+	const selfDNSChangeWindow = 3 * time.Second
+	suppressor, suppresses := s.opts.Session.(interface{ SuppressSelfDNSChange(time.Duration) })
+	if suppresses {
+		suppressor.SuppressSelfDNSChange(selfDNSChangeWindow)
+	}
 	var err error
 	if dns, ok := s.opts.DNS.(contextSystemDNS); ok {
 		err = dns.SetContext(ctx)
@@ -933,6 +938,9 @@ func (s *server) applyDNSForEpochWithCancel(fgCtx context.Context, epoch uint64)
 	}
 	if err != nil {
 		return &dnsError{err: err}
+	}
+	if suppresses {
+		suppressor.SuppressSelfDNSChange(selfDNSChangeWindow)
 	}
 
 	s.dnsMu.Lock()

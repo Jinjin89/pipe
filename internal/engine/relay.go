@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -38,7 +36,7 @@ type relayState struct {
 	fastPorts     string
 	stealthDetour string
 	bootstrap     *option.DomainResolveOptions
-	stopMonitor   func()
+	monitorResets bool
 	noCooldown    bool
 
 	mu          sync.Mutex
@@ -85,18 +83,10 @@ func (r *relayState) endpoint(port uint16) M.Socksaddr {
 	return endpoint
 }
 
-func (r *relayState) watchNetwork(monitor tun.DefaultInterfaceMonitor) {
-	if monitor == nil {
-		return
-	}
-	callback := monitor.RegisterCallback(func(_ *control.Interface, _ int) { r.reset() })
-	r.stopMonitor = func() { monitor.UnregisterCallback(callback) }
-}
-
 func (r *relayState) interfaceUpdated(tag string) {
 	// The monitor resets monitored engines before their subscribers run.
 	// Without it, Stealth owns the reset when both tiers receive the update.
-	if r.stopMonitor == nil && (tag == "stealth" || !r.stealth) {
+	if !r.monitorResets && (tag == "stealth" || !r.stealth) {
 		r.reset()
 	}
 }

@@ -28,6 +28,8 @@ type clientEngine interface {
 	ProbeLatency(context.Context, string, bool) (bool, time.Duration, bool, error)
 	MeasureRTT(context.Context, string) (time.Duration, bool, error)
 	SelectTier(string) error
+	FastGeneration() uint64
+	RetireFastGeneration(uint64) bool
 	RelayState(string) string
 	VPNOnline() bool
 	RefreshVPNNetwork(reset bool) (bool, error)
@@ -99,9 +101,10 @@ type session struct {
 	autoDone   chan struct{}
 	netIPv6    bool
 
-	life    sync.Mutex
-	closing bool
-	work    sync.WaitGroup // TestRoutes calls
+	life        sync.Mutex
+	closing     bool
+	probeCancel context.CancelFunc // guarded by life
+	work        sync.WaitGroup     // in-flight operations that use the engine
 }
 
 // begin registers a background task; it fails once the session is closing.
@@ -193,9 +196,19 @@ func (b *bridge) buildSession(next settings, platform Platform, holdTun func(fun
 			controller.ObserveTraffic()
 		}
 	}
-	compiled.ObserveFastDial = func(err error) {
+	compiled.ObserveFastDemand = func(gen uint64) {
 		if controller := s.controller.Load(); s.online.Load() && controller != nil {
-			controller.ObserveFastDial(err)
+			controller.ObserveFastDemand(gen)
+		}
+	}
+	compiled.ObserveFastProgress = func(gen uint64) {
+		if controller := s.controller.Load(); s.online.Load() && controller != nil {
+			controller.ObserveFastProgress(gen)
+		}
+	}
+	compiled.ObserveFastFailure = func(gen uint64, err error) {
+		if controller := s.controller.Load(); s.online.Load() && controller != nil {
+			controller.ObserveFastFailure(gen, err)
 		}
 	}
 	compiled.ObserveFastStall = func() {
@@ -258,22 +271,40 @@ func (b *bridge) activate(s *session, guard func()) {
 		name = "server"
 	}
 	logs.Add(logring.Info, "pipe", "Connected to "+name)
+	if s.client.Mode != config.Direct && s.online.Load() && s.begin() {
+		ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+		s.life.Lock()
+		s.probeCancel = cancel
+		s.life.Unlock()
+		go func() {
+			defer s.work.Done()
+			defer s.cancelConnectProbe()
+			b.connectProbe(ctx, s, tier)
+		}()
+	}
 	b.resumeAuto(s)
 	s.reportDone = make(chan struct{})
 	go b.report(s)
-	if s.client.Mode != config.Direct && s.online.Load() && s.begin() {
-		go func() {
-			defer s.work.Done()
-			b.connectProbe(s, s.engine, tier)
-		}()
+}
+
+func (s *session) cancelConnectProbe() {
+	s.life.Lock()
+	defer s.life.Unlock()
+	if s.probeCancel != nil {
+		s.probeCancel()
+		s.probeCancel = nil
 	}
 }
 
 // connectProbe checks the active tier once after connecting.
-func (b *bridge) connectProbe(s *session, instance clientEngine, tier string) {
-	ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
-	defer cancel()
-	_, _, _, _ = instance.ProbeLatency(ctx, tier, false)
+func (b *bridge) connectProbe(ctx context.Context, s *session, tier string) {
+	b.stateMu.Lock()
+	current := b.owner == s && b.state.Tier == tier
+	b.stateMu.Unlock()
+	if !current || ctx.Err() != nil {
+		return
+	}
+	_, _, _, _ = s.engine.ProbeLatency(ctx, tier, false)
 }
 
 func displayedTier(mode string, tier failover.Tier) string {
@@ -349,6 +380,7 @@ func (s *session) close() error {
 	s.closing = true
 	s.life.Unlock()
 	s.cancel()
+	s.cancelConnectProbe()
 	s.work.Wait()
 	s.disableAuto()
 	if s.reportDone != nil {
@@ -378,6 +410,7 @@ func (b *bridge) setTier(value string) error {
 	if selected == failover.Auto {
 		selected = failover.Fast
 	}
+	s.cancelConnectProbe()
 	if err := s.engine.SelectTier(string(selected)); err != nil {
 		_ = b.enableAuto(s)
 		b.resumeAuto(s)
@@ -511,13 +544,16 @@ func (b *bridge) enableAuto(s *session) error {
 		extraProbeTime = engine.RelayFallbackDelay
 	}
 	controller, err := failover.New(failover.Options{
-		Tiers:          failover.Available(s.client.Profile.CDN != ""),
-		ExtraProbeTime: extraProbeTime,
+		Tiers:                failover.Available(s.client.Profile.CDN != ""),
+		ExtraProbeTime:       extraProbeTime,
+		FastGeneration:       s.engine.FastGeneration,
+		RetireFastGeneration: s.engine.RetireFastGeneration,
 		Probe: func(ctx context.Context, tier failover.Tier, burst bool) (bool, error) {
 			stalled, _, _, err := s.engine.ProbeLatency(ctx, string(tier), burst)
 			return stalled, err
 		},
 		Select: func(tier failover.Tier) error {
+			s.cancelConnectProbe()
 			if err := s.engine.SelectTier(string(tier)); err != nil {
 				return err
 			}

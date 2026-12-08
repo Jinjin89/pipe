@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,10 +36,12 @@ type bootstrapDNSOptions struct {
 // refresh is pending or an upstream is temporarily unavailable.
 type bootstrapDNS struct {
 	dns.TransportAdapter
-	manager   adapter.DNSTransportManager
-	hosts     map[string]bool
-	upstreams []adapter.DNSTransport
-	ctx       context.Context
+	manager       adapter.DNSTransportManager
+	hosts         map[string]bool
+	upstreams     []adapter.DNSTransport
+	ctx           context.Context
+	liveIPv6      func() bool
+	ipv6Upstreams map[string]bool
 
 	mu         sync.Mutex
 	cache      map[mDNS.Question]*bootstrapRecord
@@ -152,10 +155,14 @@ func (b *bootstrapDNS) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 	if question.Qtype == mDNS.TypeA {
 		other.Qtype = mDNS.TypeAAAA
 	}
+	aaaa := question.Qtype == mDNS.TypeAAAA
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if aaaa && !b.allowsIPv6() {
+			return new(mDNS.Msg).SetReply(message), nil
 		}
 		b.mu.Lock()
 		if b.ctx == nil || b.ctx.Err() != nil {
@@ -178,12 +185,16 @@ func (b *bootstrapDNS) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 		b.mu.Unlock()
 
 		if response != nil {
-			return bootstrapReply(response, message), nil
+			return b.reply(response, message), nil
 		}
 		if pending == nil {
 			return nil, err
 		}
 		for {
+			allowIPv6 := b.allowsIPv6()
+			if aaaa && !allowIPv6 {
+				return new(mDNS.Msg).SetReply(message), nil
+			}
 			b.mu.Lock()
 			// Recheck ownership before handling either completion or grace expiry.
 			if pending.reset || pending.generation != b.generation {
@@ -192,12 +203,16 @@ func (b *bootstrapDNS) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 			}
 			if !pending.completed.IsZero() {
 				b.mu.Unlock()
-				return bootstrapLookupReply(pending, message)
+				return b.lookupReply(pending, message)
 			}
-			if peer := b.cache[other]; pending.grace.IsZero() && peer != nil && len(adapter.DNSResponseAddresses(peer.response)) > 0 {
+			usePeer := aaaa || allowIPv6
+			if peer := b.cache[other]; usePeer && pending.grace.IsZero() && peer != nil && len(adapter.DNSResponseAddresses(peer.response)) > 0 {
 				pending.grace = time.Now().Add(bootstrapFamilyGrace)
 			}
 			graceDeadline, changed := pending.grace, b.changed
+			if !usePeer {
+				graceDeadline = time.Time{}
+			}
 			if !graceDeadline.IsZero() && !time.Now().Before(graceDeadline) {
 				b.mu.Unlock()
 				return new(mDNS.Msg).SetReply(message), nil
@@ -223,13 +238,16 @@ func (b *bootstrapDNS) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 	}
 }
 
+func (b *bootstrapDNS) allowsIPv6() bool { return b.liveIPv6 == nil || b.liveIPv6() }
+
 // bootstrapLookupReply always uses an answer that arrived; a failure after the
 // other family's grace is an empty answer, so the dial goes on with that family.
-func bootstrapLookupReply(pending *bootstrapLookup, query *mDNS.Msg) (*mDNS.Msg, error) {
+func (b *bootstrapDNS) lookupReply(pending *bootstrapLookup, query *mDNS.Msg) (*mDNS.Msg, error) {
 	if pending.err == nil {
-		return bootstrapReply(pending.response, query), nil
+		return b.reply(pending.response, query), nil
 	}
-	if !pending.grace.IsZero() && pending.completed.After(pending.grace) {
+	allowIPv6 := b.allowsIPv6()
+	if !allowIPv6 && ipv6AddressQuestion(query) || allowIPv6 && !pending.grace.IsZero() && pending.completed.After(pending.grace) {
 		return new(mDNS.Msg).SetReply(query), nil
 	}
 	return nil, pending.err
@@ -280,6 +298,9 @@ func (b *bootstrapDNS) exchangeUpstream(ctx context.Context, message *mDNS.Msg) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if b.ipv6Upstreams[upstream.Tag()] && !b.allowsIPv6() {
+			continue
+		}
 		attemptCtx, cancel := context.WithTimeout(ctx, bootstrapUpstreamTimeout)
 		response, err := upstream.Exchange(attemptCtx, message)
 		cancel()
@@ -294,12 +315,30 @@ func (b *bootstrapDNS) exchangeUpstream(ctx context.Context, message *mDNS.Msg) 
 		}
 		failures = append(failures, fmt.Errorf("%s: %w", upstream.Tag(), err))
 	}
+	if len(failures) == 0 {
+		return nil, errors.New("no eligible proxy endpoint DNS upstreams")
+	}
 	return nil, fmt.Errorf("proxy endpoint DNS lookup failed: %w", errors.Join(failures...))
 }
 
-func bootstrapReply(response, query *mDNS.Msg) *mDNS.Msg {
+func (b *bootstrapDNS) reply(response, query *mDNS.Msg) *mDNS.Msg {
+	allowIPv6 := b.allowsIPv6()
+	if !allowIPv6 && ipv6AddressQuestion(query) {
+		return new(mDNS.Msg).SetReply(query)
+	}
 	reply := response.Copy()
 	reply.Id = query.Id
+	if !allowIPv6 {
+		// Bootstrap requests address records only. Ignore any IPv6 address
+		// or service bindings included in a cached IPv4 reply.
+		otherFamily := func(record mDNS.RR) bool {
+			kind := record.Header().Rrtype
+			return kind == mDNS.TypeAAAA || kind == mDNS.TypeHTTPS || kind == mDNS.TypeSVCB
+		}
+		reply.Answer = slices.DeleteFunc(reply.Answer, otherFamily)
+		reply.Ns = slices.DeleteFunc(reply.Ns, otherFamily)
+		reply.Extra = slices.DeleteFunc(reply.Extra, otherFamily)
+	}
 	return reply
 }
 
