@@ -127,7 +127,16 @@ func directoryCover(path string) (*staticCover, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &staticCover{dir: root, Handler: http.FileServerFS(root.FS())}, nil
+	files := http.FileServerFS(root.FS())
+	return &staticCover{
+		dir: root,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !allowReadOnlyMethod(w, r) {
+				return
+			}
+			files.ServeHTTP(w, r)
+		}),
+	}, nil
 }
 
 // webUpstreamWarning explains the cost of a public --web-upstream. Standalone

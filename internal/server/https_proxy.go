@@ -94,18 +94,23 @@ func (p *httpsProxy) update(next []Device) {
 func (p *httpsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header := r.Header.Get("Proxy-Authorization")
 	r.Header.Del("Proxy-Authorization")
-	if header == "" {
+	proxyRequest := r.Method == http.MethodConnect || r.URL.IsAbs()
+	if !proxyRequest && (header == "" || r.ProtoMajor < 2) {
 		p.site.ServeHTTP(w, r)
 		return
 	}
-	if r.Method != http.MethodConnect && !r.URL.IsAbs() && r.ProtoMajor < 2 {
-		p.site.ServeHTTP(w, r)
+	if header == "" {
+		proxyAuthRequired(w)
 		return
 	}
 	peer, _ := netip.ParseAddrPort(r.RemoteAddr)
 	name, password := proxyCredentials(header)
 	ctx, finish, accepted := p.acquire(r.Context(), peer.Addr(), name, password)
 	if !accepted {
+		if proxyRequest {
+			proxyAuthRequired(w)
+			return
+		}
 		p.site.ServeHTTP(w, r)
 		return
 	}
@@ -320,6 +325,11 @@ func dialOrder(addresses []netip.Addr) []netip.Addr {
 
 func proxyError(w http.ResponseWriter, _ *http.Request, _ error) {
 	http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+}
+
+func proxyAuthRequired(w http.ResponseWriter) {
+	w.Header().Set("Proxy-Authenticate", `Basic realm="Proxy"`)
+	http.Error(w, http.StatusText(http.StatusProxyAuthRequired), http.StatusProxyAuthRequired)
 }
 
 func (p *httpsProxy) connect(w http.ResponseWriter, r *http.Request) {

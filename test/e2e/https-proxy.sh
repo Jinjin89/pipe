@@ -56,11 +56,11 @@ check_https_proxy() {
   done
   pass "$check"
 
-  check='missing and wrong HTTPS proxy credentials get the normal site response'
+  check='missing and wrong HTTPS proxy credentials get a 407 challenge while origin requests get the site'
   decoy_url="https://$origin:$https_port/"
   absolute="http://$target_addr:$target_port/"
   wrong_auth='Proxy-Authorization: Basic bWFpbjp3cm9uZw=='
-  expected=$(decoy_proxy_request --write-out '%{http_code}' "$decoy_url" -o "$work_dir/proxy-site")
+  expected=$(decoy_proxy_request --write-out '%{http_code}' -D "$work_dir/proxy-site-headers" "$decoy_url" -o "$work_dir/proxy-site")
   if [[ $cover == plain-404 ]]; then
     [[ $expected == 404 ]]
     printf '404 page not found\n' | cmp - "$work_dir/proxy-site"
@@ -68,39 +68,37 @@ check_https_proxy() {
     [[ $expected == 200 ]]
     check_cover_page "$work_dir/proxy-site"
   fi
+  if grep -iq '^proxy-authenticate:' "$work_dir/proxy-site-headers"; then fail "$check"; fi
   for declared in missing wrong; do
     local headers=()
     if [[ $declared == wrong ]]; then headers=(-H "$wrong_auth"); fi
     actual=$(decoy_proxy_request --request-target "$absolute" "${headers[@]}" --write-out '%{http_code}' \
       -D "$work_dir/proxy-headers" -o "$work_dir/proxy-absolute-$declared" "$decoy_url")
-    [[ $actual == "$expected" ]]
-    cmp "$work_dir/proxy-site" "$work_dir/proxy-absolute-$declared"
-    if grep -iq '^proxy-authenticate:' "$work_dir/proxy-headers"; then fail "$check"; fi
+    [[ $actual == 407 ]]
+    if ! grep -iq '^proxy-authenticate: basic ' "$work_dir/proxy-headers"; then fail "$check"; fi
     actual=$(decoy_proxy_request -X CONNECT --request-target "$target_addr:$tls_target_port" \
       "${headers[@]}" --write-out '%{http_code}' -D "$work_dir/proxy-headers" \
       -o "$work_dir/proxy-connect-$declared" "$decoy_url")
-    [[ $actual != 407 ]]
-    if [[ $cover == plain-404 ]]; then
-      [[ $actual == 404 ]]
-      cmp "$work_dir/proxy-site" "$work_dir/proxy-connect-$declared"
-    fi
-    if grep -iq '^proxy-authenticate:' "$work_dir/proxy-headers"; then fail "$check"; fi
+    [[ $actual == 407 ]]
+    if ! grep -iq '^proxy-authenticate: basic ' "$work_dir/proxy-headers"; then fail "$check"; fi
   done
   cmp "$work_dir/proxy-connect-missing" "$work_dir/proxy-connect-wrong"
   pass "$check"
 }
 
 check_https_proxy_revocation() {
-  local revoked_auth body
-  check='revoked HTTPS proxy credentials get the decoy'
+  local revoked_auth body status
+  check='revoked HTTPS proxy credentials get 407'
   body=$(https_curl "$main_proxy" --fail "https://$target_addr:$tls_target_port/")
   [[ $body == 'pipe HTTPS target' ]]
   if https_curl "$revoked_proxy" --fail "https://$target_addr:$tls_target_port/" >/dev/null 2>&1; then
     fail "$check (CONNECT accepted a revoked device)"
   fi
   revoked_auth="Proxy-Authorization: Basic $(printf '%s' "${revoked_proxy#https://}" | cut -d@ -f1 | base64 -w0)"
-  decoy_proxy_request --request-target "$absolute" -H "$revoked_auth" "$decoy_url" > "$work_dir/proxy-revoked"
-  cmp "$work_dir/proxy-site" "$work_dir/proxy-revoked"
+  status=$(decoy_proxy_request --request-target "$absolute" -H "$revoked_auth" --write-out '%{http_code}' \
+    -D "$work_dir/proxy-revoked-headers" -o "$work_dir/proxy-revoked" "$decoy_url")
+  [[ $status == 407 ]]
+  if ! grep -iq '^proxy-authenticate: basic ' "$work_dir/proxy-revoked-headers"; then fail "$check"; fi
   body=$(https_curl "$main_proxy" --fail "https://$target_addr:$tls_target_port/")
   [[ $body == 'pipe HTTPS target' ]]
   pass "$check"

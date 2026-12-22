@@ -331,14 +331,28 @@ func TestSharedProxyCover(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy := newHTTPSProxy(cover, nil)
-	for _, method := range []string{http.MethodGet, http.MethodConnect} {
+	for _, tc := range []struct {
+		method, target string
+		wantCode       int
+		wantBody       string
+		wantChallenge  bool
+	}{
+		{http.MethodGet, "/nonexistent", http.StatusNotFound, "404 page not found\n", false},
+		{http.MethodGet, "http://11.0.0.80/nonexistent", http.StatusProxyAuthRequired, "Proxy Authentication Required\n", true},
+		{http.MethodConnect, "http://11.0.0.80/nonexistent", http.StatusProxyAuthRequired, "Proxy Authentication Required\n", true},
+		{http.MethodConnect, "11.0.0.80:443", http.StatusProxyAuthRequired, "Proxy Authentication Required\n", true},
+	} {
 		for _, auth := range []string{"", basicProxyAuth("phone", "wrong")} {
-			req := httptest.NewRequest(method, "http://11.0.0.80/nonexistent", nil)
+			req := httptest.NewRequest(tc.method, tc.target, nil)
 			req.Header.Set("Proxy-Authorization", auth)
 			w := httptest.NewRecorder()
 			proxy.ServeHTTP(w, req)
-			if w.Code != http.StatusNotFound || w.Body.String() != "404 page not found\n" || w.Header().Get("Proxy-Authenticate") != "" {
-				t.Fatalf("unexpected unauthenticated response for %s", method)
+			wantAuth := ""
+			if tc.wantChallenge {
+				wantAuth = `Basic realm="Proxy"`
+			}
+			if w.Code != tc.wantCode || w.Body.String() != tc.wantBody || w.Header().Get("Proxy-Authenticate") != wantAuth {
+				t.Fatalf("unexpected unauthenticated response for %s %s: %d %q %v", tc.method, tc.target, w.Code, w.Body.String(), w.Header())
 			}
 		}
 	}
@@ -350,9 +364,15 @@ func TestSharedProxyCover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cover.(*staticCover).dir.Close()
 	w := httptest.NewRecorder()
 	newHTTPSProxy(cover, nil).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
 	if w.Code != http.StatusOK || w.Body.String() != "dedicated site" {
 		t.Fatal("the --www cover did not serve the configured site")
+	}
+	connect := httptest.NewRecorder()
+	newHTTPSProxy(cover, nil).ServeHTTP(connect, httptest.NewRequest(http.MethodConnect, "11.0.0.80:443", nil))
+	if connect.Code != http.StatusProxyAuthRequired || connect.Header().Get("Proxy-Authenticate") != `Basic realm="Proxy"` {
+		t.Fatalf("unexpected unauthenticated CONNECT response on --www cover: %d %v", connect.Code, connect.Header())
 	}
 }

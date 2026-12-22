@@ -349,4 +349,15 @@ func TestCoverPageServesStaticContent(t *testing.T) {
 	if missing.Code != http.StatusNotFound || missing.Body.String() != "404 page not found\n" {
 		t.Fatalf("missing page: status %d, body %q", missing.Code, missing.Body.String())
 	}
+	for _, tc := range []struct{ method, target string }{
+		{http.MethodConnect, "11.0.0.80:443"},
+		{http.MethodPost, "/"},
+	} {
+		w := httptest.NewRecorder()
+		page.ServeHTTP(w, httptest.NewRequest(tc.method, tc.target, nil))
+		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET, HEAD" ||
+			w.Header().Get("Proxy-Authenticate") != "" {
+			t.Fatalf("%s %s: status %d, headers %v", tc.method, tc.target, w.Code, w.Header())
+		}
+	}
 }

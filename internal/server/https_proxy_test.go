@@ -29,7 +29,7 @@ import (
 	"pipe/internal/overload"
 )
 
-func TestHTTPSProxyUnauthenticatedRequestsUseTheSite(t *testing.T) {
+func TestHTTPSProxyUnauthenticatedRequestsUseTheSiteOrChallenge(t *testing.T) {
 	device := Device{Name: "device"}
 	device.HTTPSProxyPassword = "test-password"
 	site := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,10 +40,13 @@ func TestHTTPSProxyUnauthenticatedRequestsUseTheSite(t *testing.T) {
 		w.WriteHeader(418)
 		fmt.Fprintf(w, "%s %s", r.Method, r.RequestURI)
 	})
-	for _, request := range []struct{ method, target string }{
-		{http.MethodConnect, "11.0.0.80:443"},
-		{http.MethodGet, "http://11.0.0.80/path"},
-		{http.MethodGet, "/normal"},
+	for _, request := range []struct {
+		method, target string
+		challenge      bool
+	}{
+		{http.MethodConnect, "11.0.0.80:443", true},
+		{http.MethodGet, "http://11.0.0.80/path", true},
+		{http.MethodGet, "/normal", false},
 	} {
 		for _, auth := range []string{"", basicProxyAuth("device", "wrong"), "Basic malformed"} {
 			req := httptest.NewRequest(request.method, request.target, nil)
@@ -57,6 +60,13 @@ func TestHTTPSProxyUnauthenticatedRequestsUseTheSite(t *testing.T) {
 				return nil, nil
 			}
 			p.ServeHTTP(got, req)
+			if request.challenge {
+				if got.Code != http.StatusProxyAuthRequired || got.Header().Get("Proxy-Authenticate") != `Basic realm="Proxy"` ||
+					got.Header().Get("X-Site") != "" {
+					t.Fatalf("expected 407 challenge for %s %s, got %d %v", request.method, request.target, got.Code, got.Header())
+				}
+				continue
+			}
 			if got.Code != expected.Code || got.Body.String() != expected.Body.String() ||
 				got.Header().Get("X-Site") != "custom" || got.Header().Get("Proxy-Authenticate") != "" {
 				t.Fatalf("response differs from the site for %s", request.method)
@@ -78,8 +88,8 @@ func TestHTTPSProxyMissingAuthSkipsFailureAccounting(t *testing.T) {
 		req.RemoteAddr = "11.0.0.81:12345"
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, req)
-		if w.Code != http.StatusNotFound || len(p.failures) != 0 {
-			t.Fatal("anonymous request did not go directly to the site")
+		if w.Code != http.StatusProxyAuthRequired || w.Header().Get("Proxy-Authenticate") != `Basic realm="Proxy"` || len(p.failures) != 0 {
+			t.Fatalf("anonymous proxy request did not return 407 without failure accounting: %d %v", w.Code, w.Header())
 		}
 	}
 }
@@ -397,19 +407,24 @@ func TestHTTPSProxyOverloadPreservesCoverAndBackoff(t *testing.T) {
 	p.now = func() time.Time { return now }
 	bad := device
 	bad.HTTPSProxyPassword = "wrong-password"
-	checkCover := func(credentials Device) {
+	checkRejected := func(credentials Device) {
 		t.Helper()
-		if w := proxyTestConnect(t.Context(), p, credentials, "11.0.0.80:443"); w.Code != http.StatusTeapot || w.Header().Get("Retry-After") != "" {
-			t.Fatalf("failed or cooling-down login lost cover: %d, %v", w.Code, w.Header())
+		if w := proxyTestConnect(t.Context(), p, credentials, "11.0.0.80:443"); w.Code != http.StatusProxyAuthRequired || w.Header().Get("Retry-After") != "" {
+			t.Fatalf("failed or cooling-down login did not return 407: %d, %v", w.Code, w.Header())
 		}
 	}
 	for _, credentials := range []Device{bad, bad, bad, device} {
-		checkCover(credentials)
+		checkRejected(credentials)
 	}
 	now = now.Add(time.Second)
-	checkCover(bad) // the fourth failure starts a two-second cooldown
+	checkRejected(bad) // the fourth failure starts a two-second cooldown
 	now = now.Add(time.Second)
-	checkCover(device)
+	checkRejected(device)
+	cover := httptest.NewRecorder()
+	p.ServeHTTP(cover, httptest.NewRequest(http.MethodGet, "/", nil))
+	if cover.Code != http.StatusTeapot {
+		t.Fatalf("ordinary cover request under overload = %d", cover.Code)
+	}
 	now = now.Add(time.Second)
 	if w := proxyTestConnect(t.Context(), p, device, "11.0.0.80:443"); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "3" {
 		t.Fatalf("overload response = %d, %v", w.Code, w.Header())

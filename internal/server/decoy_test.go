@@ -95,6 +95,16 @@ func TestDecoyDirectoryTakesPrecedence(t *testing.T) {
 	if w.Code != http.StatusOK || w.Body.String() != body {
 		t.Fatalf("expected the configured website, got %d %q", w.Code, w.Body.String())
 	}
+	for _, tc := range []struct{ method, target string }{
+		{http.MethodConnect, "11.0.0.80:443"},
+		{http.MethodPost, "/"},
+	} {
+		rejected := httptest.NewRecorder()
+		decoy.ServeHTTP(rejected, httptest.NewRequest(tc.method, tc.target, nil))
+		if rejected.Code != http.StatusMethodNotAllowed || rejected.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s %s: status %d, headers %v", tc.method, tc.target, rejected.Code, rejected.Header())
+		}
+	}
 }
 
 func TestWebServerDiscardsErrorLog(t *testing.T) {

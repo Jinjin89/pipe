@@ -18,7 +18,19 @@ import (
 
 type coverPage []byte
 
+func allowReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	w.Header().Set("Allow", "GET, HEAD")
+	http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+	return false
+}
+
 func (page coverPage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !allowReadOnlyMethod(w, r) {
+		return
+	}
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/index.html"):
 		// Remove the explicit index path in the same way as a file server.
