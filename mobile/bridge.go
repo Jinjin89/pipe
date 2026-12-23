@@ -4,6 +4,8 @@ package mobile
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -18,6 +20,7 @@ import (
 	"pipe/internal/config"
 	"pipe/internal/engine"
 	"pipe/internal/failover"
+	"pipe/internal/link"
 	"pipe/internal/logring"
 	"pipe/internal/update"
 )
@@ -42,6 +45,7 @@ func createEngine(ctx context.Context, options engine.Options) (clientEngine, er
 type vpnStatus struct {
 	Running         bool                    `json:"running"`
 	Blocked         bool                    `json:"blocked,omitempty"`
+	SessionID       int64                   `json:"sessionId,omitempty"`
 	Mode            string                  `json:"mode"`
 	Tier            string                  `json:"tier"`
 	TierPreference  string                  `json:"tierPreference"`
@@ -68,12 +72,14 @@ type routeLatency struct {
 }
 
 type bridge struct {
-	mu        sync.Mutex
-	active    *session
-	starting  bool
-	updates   []*update.Manager
-	newEngine func(context.Context, engine.Options) (clientEngine, error)
-	guard     func() // owns the current Android VPN descriptor independent of the engine
+	mu            sync.Mutex
+	active        *session
+	starting      bool
+	updates       []*update.Manager
+	newEngine     func(context.Context, engine.Options) (clientEngine, error)
+	nextSessionID atomic.Int64
+	guard         func()   // owns the current Android VPN descriptor independent of the engine
+	guardPlatform Platform // owning service platform retained while blocked
 
 	stateMu sync.Mutex
 	state   vpnStatus
@@ -85,6 +91,7 @@ type bridge struct {
 
 type session struct {
 	settings
+	sessionID     int64
 	platform      Platform
 	engine        clientEngine
 	ctx           context.Context
@@ -151,8 +158,62 @@ func (b *bridge) start(profile, prefsJSON string, platform Platform) error {
 		}
 		return b.startError(err.Error())
 	}
-	b.activate(s, release)
+	b.activate(s, release, true)
 	return nil
+}
+
+func profileIdentity(profile *link.Profile) string {
+	if profile == nil {
+		return ""
+	}
+	encoded, err := profile.Encode()
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(encoded))
+	return hex.EncodeToString(sum[:])
+}
+
+func (b *bridge) switchProfile(profile, prefsJSON string) error {
+	next, err := prepare(profile, prefsJSON)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.starting = true
+	defer func() { b.starting = false }()
+	for _, manager := range b.updates {
+		manager.CancelDirect()
+	}
+	if previous := b.active; previous != nil {
+		netIPv6 := engine.VPNNetworkIPv6(previous.platform.NetworkState())
+		return b.replaceForNetworkWithReset(previous, next, netIPv6, true)
+	}
+	if b.guard != nil {
+		platform := b.guardPlatform
+		if platform == nil {
+			return errors.New("VPN platform is unavailable")
+		}
+		netIPv6 := engine.VPNNetworkIPv6(platform.NetworkState())
+		replacement, guard, err := b.buildGuarded(next, platform, netIPv6)
+		if err != nil {
+			if guard != nil {
+				// A new TUN was established before failure: release the old guard and keep the newest.
+				b.replaceGuard(guard)
+			}
+			b.stateMu.Lock()
+			b.state.Running = false
+			b.state.Blocked = true
+			b.state.LastError = err.Error()
+			b.stateMu.Unlock()
+			platform.OnStatus(b.statusJSON())
+			return err
+		}
+		b.activate(replacement, guard, true)
+		return nil
+	}
+	return errors.New("VPN is not running")
 }
 
 func (b *bridge) buildGuarded(next settings, platform Platform, netIPv6 bool) (s *session, release func(), err error) {
@@ -234,43 +295,59 @@ func (b *bridge) buildSession(next settings, platform Platform, holdTun func(fun
 	return s, nil
 }
 
-func (b *bridge) activate(s *session, guard func()) {
+func (b *bridge) activate(s *session, guard func(), resetMetrics bool) {
 	connectedSince := time.Now().UnixMilli()
 	routes := map[string]routeLatency{}
 	var measuredAt *time.Time
+	var preserveMetrics bool
+	var prevUp, prevDown int64
 	if previous := b.active; previous != nil {
-		b.stateMu.Lock()
-		if b.state.Running && b.state.ConnectedSince != 0 {
-			connectedSince = b.state.ConnectedSince
+		preserveMetrics = !resetMetrics && previous.profileKey != "" && previous.profileKey == s.profileKey
+		if preserveMetrics {
+			b.stateMu.Lock()
+			if b.state.Running && b.state.ConnectedSince != 0 {
+				connectedSince = b.state.ConnectedSince
+			}
+			if previous.client.Relay == s.client.Relay && previous.client.IPv6 == s.client.IPv6 && previous.netIPv6 == s.netIPv6 {
+				routes, measuredAt = maps.Clone(b.state.Routes), b.state.MeasurementAt
+			}
+			b.stateMu.Unlock()
 		}
-		if previous.client.Relay == s.client.Relay && previous.client.IPv6 == s.client.IPv6 && previous.netIPv6 == s.netIPv6 {
-			routes, measuredAt = b.state.Routes, b.state.MeasurementAt
-		}
-		b.stateMu.Unlock()
 		_ = previous.close()
+		if preserveMetrics {
+			prevUp, prevDown = previous.up.Load(), previous.down.Load()
+			s.up.Add(prevUp)
+			s.down.Add(prevDown)
+		}
 		if runtime.GOOS == "android" {
 			debug.FreeOSMemory()
 		}
 	}
+	s.sessionID = b.nextSessionID.Add(1)
 	b.active = s
+	b.guardPlatform = s.platform
 	b.replaceGuard(guard)
 	tier := displayedTier(s.client.Mode, s.client.Tier)
+	// Snapshot the actual replacement counters and timestamp synchronously after
+	// establishment, previous.close(), and FreeOSMemory() so pre-report traffic
+	// cannot spike the first reported rate.
+	reportStart := time.Now()
+	upBytes, downBytes := s.up.Load(), s.down.Load()
+	safeName := sanitizeDisplayName(s.client.Profile.Name, s.client.Profile)
 	b.stateMu.Lock()
 	b.owner = s
 	b.state = vpnStatus{
-		Running: true, Mode: s.client.Mode, Tier: tier,
+		Running: true, SessionID: s.sessionID, Mode: s.client.Mode, Tier: tier,
 		TierPreference: string(s.client.Tier), RescueAvailable: s.client.Profile.CDN != "",
-		Server: s.client.Profile.Name, Routes: routes, MeasurementAt: measuredAt,
+		Server: safeName, Routes: routes, MeasurementAt: measuredAt,
 		LatencyMs: routeMs(routes, tier),
-		Relay:     s.relayHost, RelayState: s.engine.RelayState(tier),
+		Relay:     sanitizeMetadataField(s.relayHost, s.client.Profile, "[redacted relay]"),
+		RelayState: s.engine.RelayState(tier),
+		UpBytes: upBytes, DownBytes: downBytes,
 		ConnectedSince: connectedSince,
 	}
 	b.stateMu.Unlock()
-	name := s.client.Profile.Name
-	if name == "" {
-		name = "server"
-	}
-	logs.Add(logring.Info, "pipe", "Connected to "+name)
+	logs.Add(logring.Info, "pipe", "Connected to "+safeName)
 	if s.client.Mode != config.Direct && s.online.Load() && s.begin() {
 		ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
 		s.life.Lock()
@@ -284,7 +361,7 @@ func (b *bridge) activate(s *session, guard func()) {
 	}
 	b.resumeAuto(s)
 	s.reportDone = make(chan struct{})
-	go b.report(s)
+	go b.report(s, upBytes, downBytes, reportStart)
 }
 
 func (s *session) cancelConnectProbe() {
@@ -352,10 +429,16 @@ func (b *bridge) endSession(guard func(), reason string) {
 	if s != nil {
 		err = s.close()
 	}
+	if guard == nil {
+		b.guardPlatform = nil
+	} else if s != nil {
+		b.guardPlatform = s.platform
+	}
 	b.replaceGuard(guard)
 	b.stateMu.Lock()
 	b.owner = nil
 	b.state.Running, b.state.Blocked = false, guard != nil
+	b.state.SessionID = 0
 	b.state.Tier = ""
 	b.state.Relay, b.state.RelayState = "", ""
 	b.state.LatencyMs, b.state.ConnectedSince = nil, 0
@@ -474,9 +557,13 @@ func (b *bridge) replace(previous *session, next settings) error {
 }
 
 func (b *bridge) replaceForNetwork(previous *session, next settings, netIPv6 bool) error {
+	return b.replaceForNetworkWithReset(previous, next, netIPv6, false)
+}
+
+func (b *bridge) replaceForNetworkWithReset(previous *session, next settings, netIPv6 bool, resetMetrics bool) error {
 	replacement, guard, err := b.buildGuarded(next, previous.platform, netIPv6)
 	if err == nil {
-		b.activate(replacement, guard)
+		b.activate(replacement, guard, resetMetrics)
 		return nil
 	}
 	if guard == nil {
@@ -486,7 +573,7 @@ func (b *bridge) replaceForNetwork(previous *session, next settings, netIPv6 boo
 	// Retain it across a failed engine start, including a failed rollback.
 	restored, rollbackGuard, restoreErr := b.buildGuarded(previous.settings, previous.platform, previous.netIPv6)
 	if restoreErr == nil {
-		b.activate(restored, rollbackGuard)
+		b.activate(restored, rollbackGuard, false)
 		guard()
 	} else {
 		if rollbackGuard != nil {
@@ -506,26 +593,63 @@ func (b *bridge) networkChanged(reset bool) {
 		// pauses until a network returns, so a handoff swaps the TUN at most once.
 		state := s.platform.NetworkState()
 		if netIPv6 := engine.VPNNetworkIPv6(state); netIPv6 != s.netIPv6 && engine.VPNNetworkOnline(state) {
-			_ = b.replaceForNetwork(s, s.settings, netIPv6)
+			// Invalidate RTT measurements and cancel in-flight probes before attempting rebuild
+			// so stale RTT can never survive a failed rebuild and rollback.
+			s.cancelNetwork()
+			b.update(s, func(status *vpnStatus) {
+				status.Routes = map[string]routeLatency{}
+				status.MeasurementAt = nil
+				status.LatencyMs = nil
+			})
+			if err := b.replaceForNetwork(s, s.settings, netIPv6); err != nil {
+				if current := b.active; current != nil {
+					if current == s && current.networkCtx.Err() != nil {
+						current.networkCtx, current.cancelNetwork = context.WithCancel(current.ctx)
+					}
+					b.update(current, func(status *vpnStatus) { status.LastError = err.Error() })
+					current.notify()
+					current.platform.OnStatus(b.statusJSON())
+				}
+			}
 			return
+		}
+		// Invalidate RTT measurements and cancel in-flight probes on any physical network change,
+		// even when IPv6 availability stays unchanged.
+		if reset {
+			s.cancelNetwork()
+			b.update(s, func(status *vpnStatus) {
+				status.Routes = map[string]routeLatency{}
+				status.MeasurementAt = nil
+				status.LatencyMs = nil
+			})
 		}
 		online, err := s.engine.RefreshVPNNetwork(reset)
 		if err != nil {
+			b.update(s, func(status *vpnStatus) { status.LastError = "Could not refresh the VPN network" })
+			s.notify()
 			return
 		}
 		s.online.Store(online)
-		if reset || !online {
-			s.cancelNetwork()
-		}
 		if !online {
+			s.cancelNetwork()
 			s.pauseAuto()
+			if reset {
+				s.notify()
+			}
 			return
 		}
 		if s.networkCtx.Err() != nil {
 			s.networkCtx, s.cancelNetwork = context.WithCancel(s.ctx)
 		}
+		b.update(s, func(status *vpnStatus) {
+			if status.LastError == "Could not refresh the VPN network" {
+				status.LastError = ""
+			}
+		})
 		if reset && s.client.Relay != "" {
 			b.refreshRelayState(s)
+		}
+		if reset {
 			s.notify()
 		}
 		if controller := s.controller.Load(); reset && controller != nil {
@@ -632,18 +756,29 @@ func routeMs(routes map[string]routeLatency, tier string) *int64 {
 }
 
 // testRoutes measures the application RTT of each available route in parallel.
-func (b *bridge) testRoutes() string {
+func (b *bridge) testRoutes() string { return b.testRoutesFor(0) }
+
+// testRoutesFor binds the route probe to expectedSessionID under b.mu when
+// expectedSessionID > 0, and ties the probe lifetime to the active network context.
+func (b *bridge) testRoutesFor(expectedSessionID int64) string {
 	b.mu.Lock()
 	s := b.active
 	var instance clientEngine
-	if s != nil {
+	var netCtx context.Context
+	var sessionCtx context.Context
+	started := false
+	if s != nil && s.engine != nil && s.client.Mode != config.Direct &&
+		(expectedSessionID <= 0 || s.sessionID == expectedSessionID) && s.begin() {
 		instance = s.engine
+		netCtx = s.networkCtx
+		sessionCtx = s.ctx
+		started = true
 	}
 	b.mu.Unlock()
 	result := map[string]routeLatency{}
-	if s != nil && instance != nil && s.client.Mode != config.Direct && s.begin() {
+	if started {
 		defer s.work.Done()
-		ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
+		ctx, cancel := context.WithTimeout(netCtx, 12*time.Second)
 		defer cancel()
 		if e, ok := instance.(interface {
 			ProbeContext(context.Context) context.Context
@@ -659,7 +794,7 @@ func (b *bridge) testRoutes() string {
 				probeCtx, stop := context.WithTimeout(ctx, 8*time.Second)
 				defer stop()
 				rtt, via, err := instance.MeasureRTT(probeCtx, string(tier))
-				entry := routeLatency{At: time.Now(), OK: err == nil && probeCtx.Err() == nil}
+				entry := routeLatency{At: time.Now(), OK: err == nil && probeCtx.Err() == nil && netCtx.Err() == nil}
 				if entry.OK && rtt > 0 {
 					entry.Ms = max(rtt.Round(time.Millisecond).Milliseconds(), 1)
 				}
@@ -672,12 +807,14 @@ func (b *bridge) testRoutes() string {
 			}()
 		}
 		wg.Wait()
-		if s.ctx.Err() == nil {
+		if netCtx.Err() == nil && sessionCtx.Err() == nil {
 			at := time.Now()
 			b.update(s, func(status *vpnStatus) {
-				status.Routes = result
-				status.MeasurementAt = &at
-				status.LatencyMs = routeMs(result, status.Tier)
+				if netCtx.Err() == nil && sessionCtx.Err() == nil {
+					status.Routes = result
+					status.MeasurementAt = &at
+					status.LatencyMs = routeMs(result, status.Tier)
+				}
 			})
 			s.notify()
 		} else {
@@ -709,10 +846,8 @@ func (b *bridge) refreshRelayState(s *session) {
 	b.update(s, func(status *vpnStatus) { status.RelayState = s.engine.RelayState(status.Tier) })
 }
 
-func (b *bridge) report(s *session) {
+func (b *bridge) report(s *session, up, down int64, last time.Time) {
 	defer close(s.reportDone)
-	last := time.Now()
-	var up, down int64
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {

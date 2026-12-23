@@ -28,6 +28,15 @@ app_denials() {
   ' "$1"
 }
 
+redact_stream() {
+  sed -E \
+    -e 's#((HTTPS|HTTP|ALL)_PROXY)=[^[:space:]"'\''<>]+#\1=[REDACTED]#Ig' \
+    -e 's#(Proxy-Authorization|Authorization):[[:space:]]*[^"'\''<>]+#\1: [REDACTED]#Ig' \
+    -e 's#(pipe|vless|vmess|hy2|hysteria2|socks5?)://[^[:space:]"'\''<>]+#[REDACTED_PROFILE]#Ig' \
+    -e 's#[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]@/"'\''<>]+:[^[:space:]@"'\''<>]+@[^[:space:]"'\''<>]+#[REDACTED_PROXY]#g' \
+    -e 's#(^|[^[:alnum:]_./:-])[[:alnum:]._%+-]+:[^[:space:]@"'\''<>]+@[[:alnum:].:-]+#\1[REDACTED_PROXY]#g'
+}
+
 write_diagnostics() (
   trap - ERR
   set +e
@@ -35,7 +44,7 @@ write_diagnostics() (
   if [[ -z $diagnostic_lab ]]; then
     diagnostic_lab=$(mktemp -d /tmp/pipe-android-diag.XXXXXX) || return
   fi
-  output=$diagnostic_lab/diagnostics.txt
+  output=$(mktemp "$diagnostic_lab/diagnostics.XXXXXX") || return
   {
     printf 'FAIL %s\n' "$failure"
     if (( adb_started )); then
@@ -45,7 +54,7 @@ write_diagnostics() (
       timeout 8 "${device[@]}" shell dumpsys connectivity | grep -i vpn
       printf '\nAndroid UI text\n'
       if timeout 8 "${device[@]}" shell uiautomator dump "$guest_ui" >/dev/null 2>&1; then
-        timeout 5 "${device[@]}" exec-out cat "$guest_ui" > "$diagnostic_lab/diagnostic-ui.xml"
+        timeout 5 "${device[@]}" exec-out cat "$guest_ui" | redact_stream > "$diagnostic_lab/diagnostic-ui.xml"
       fi
       python3 - "$diagnostic_lab/diagnostic-ui.xml" "$diagnostic_lab/ui.xml" <<'PY'
 import sys
@@ -56,6 +65,8 @@ for path in sys.argv[1:]:
         for node in ET.parse(path).iter("node"):
             if text := node.get("text"):
                 print(text)
+            if desc := node.get("content-desc"):
+                print("desc:", desc)
         break
     except (OSError, ET.ParseError):
         pass
@@ -70,9 +81,9 @@ PY
         tail -n 100 "$log"
       fi
     done
-  } 2>&1 | sed -E 's@pipe://[^[:space:]]+@<redacted profile>@g' > "$output"
-  copy=$(mktemp /tmp/pipe-android-last-diag.XXXXXX) || return
-  if cp -- "$output" "$copy" && mv -Tf -- "$copy" /tmp/pipe-android-last-diag.txt; then
+  } 2>&1 | redact_stream > "$output"
+  copy=$(mktemp /tmp/pipe-android-last-diag.XXXXXX) || { rm -f -- "$output"; return; }
+  if [[ -s $output ]] && cp -- "$output" "$copy" && mv -Tf -- "$copy" /tmp/pipe-android-last-diag.txt; then
     printf 'Diagnostics saved to /tmp/pipe-android-last-diag.txt\n' >&2
   else
     rm -f -- "$copy"
@@ -360,8 +371,11 @@ check='isolated Pipe server'
 "$pipe" server init --dir "$lab/state" --domain "$origin_host" --fast-sni "$fast_sni" \
   --cdn-domain cdn.pipe.test >/dev/null
 "$pipe" server add android-e2e --dir "$lab/state" --test-ports > "$lab/device.link"
+"$pipe" server add android-e2e-b --dir "$lab/state" --test-ports > "$lab/device-b.link"
 IFS= read -r profile < "$lab/device.link"
+IFS= read -r profile_b < "$lab/device-b.link"
 [[ $profile == pipe://* && $profile != *"'"* ]] || fail 'unexpected test profile format'
+[[ $profile_b == pipe://* && $profile_b != *"'"* && $profile_b != "$profile" ]] || fail 'unexpected second test profile format'
 : > "$lab/server.log"
 "$pipe" server run --dir "$lab/state" --test-ca "$lab/ca" --test-ports \
   --test-hosts "$target_name=$target_addr" >> "$lab/server.log" 2>&1 &
@@ -456,7 +470,8 @@ for node in root.iter("node"):
     if kind == "status":
         matched = resource == "io.pipe.app:id/status" and text.startswith(expected)
     elif kind == "detail":
-        matched = resource == "io.pipe.app:id/detail" and expected in text
+        desc = node.get("content-desc", "")
+        matched = resource == "io.pipe.app:id/detail" and (expected in text or expected in desc)
     elif kind == "id":
         matched = resource == "io.pipe.app:id/" + expected
     elif kind == "contains":
@@ -491,11 +506,167 @@ ui_gone() {
   ui_node "$1" "$2" "${3:-20}" absent
 }
 
+ui_connected_route() {
+  local expected=$1 deadline=$((SECONDS + ${2:-45}))
+  while (( SECONDS < deadline )); do
+    if timeout 20 "${device[@]}" shell uiautomator dump "$guest_ui" >/dev/null 2>&1 &&
+      timeout 5 "${device[@]}" exec-out cat "$guest_ui" > "$lab/ui.xml" &&
+      python3 - "$lab/ui.xml" "$expected" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+file, expected = sys.argv[1:]
+try:
+    root = ET.parse(file).getroot()
+except (OSError, ET.ParseError):
+    sys.exit(1)
+if root.tag != "hierarchy":
+    sys.exit(1)
+connected = False
+route_ok = False
+for node in root.iter("node"):
+    resource = node.get("resource-id", "")
+    text = node.get("text", "")
+    desc = node.get("content-desc", "")
+    if resource == "io.pipe.app:id/status" and text.startswith("Connected"):
+        connected = True
+    if resource == "io.pipe.app:id/detail" and (expected in text or expected in desc):
+        route_ok = True
+sys.exit(0 if (connected and route_ok) else 1)
+PY
+    then
+      return 0
+    fi
+    sleep .2
+  done
+  return 1
+}
+
+ui_disabled() {
+  local kind=$1 value=$2 deadline=$((SECONDS + ${3:-15}))
+  while (( SECONDS < deadline )); do
+    if timeout 20 "${device[@]}" shell uiautomator dump "$guest_ui" >/dev/null 2>&1 &&
+      timeout 5 "${device[@]}" exec-out cat "$guest_ui" > "$lab/ui.xml" &&
+      python3 - "$lab/ui.xml" "$kind" "$value" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+file, kind, expected = sys.argv[1:]
+try:
+    root = ET.parse(file).getroot()
+except (OSError, ET.ParseError):
+    sys.exit(1)
+if root.tag != "hierarchy":
+    sys.exit(1)
+for node in root.iter("node"):
+    text = node.get("text", "")
+    resource = node.get("resource-id", "")
+    matched = resource == "io.pipe.app:id/" + expected if kind == "id" else text.casefold() == expected.casefold()
+    if matched and node.get("enabled") == "false":
+        sys.exit(0)
+sys.exit(1)
+PY
+    then
+      return 0
+    fi
+    sleep .2
+  done
+  return 1
+}
+
+ui_attr() {
+  local target_desc=$1
+  timeout 20 "${device[@]}" shell uiautomator dump "$guest_ui" >/dev/null 2>&1 &&
+    timeout 5 "${device[@]}" exec-out cat "$guest_ui" > "$lab/ui.xml" &&
+    python3 - "$lab/ui.xml" "$target_desc" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+file, expected = sys.argv[1:]
+root = ET.parse(file).getroot()
+for node in root.iter("node"):
+    if node.get("content-desc", "") == expected and node.get("enabled") == "true":
+        bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+        if bounds:
+            left, top, right, bottom = map(int, bounds.groups())
+            if right > left and bottom > top:
+                print((left + right) // 2, (top + bottom) // 2)
+                sys.exit(0)
+sys.exit(1)
+PY
+}
+
+save_sanitized_ui() {
+  [[ -s $lab/ui.xml ]] || return 0
+  local tmp_ui
+  tmp_ui=$(mktemp /tmp/pipe-android-last-ui.XXXXXX) || return 0
+  if redact_stream < "$lab/ui.xml" > "$tmp_ui" && [[ -s $tmp_ui ]]; then
+    mv -Tf -- "$tmp_ui" /tmp/pipe-android-last-ui.xml
+  else
+    rm -f -- "$tmp_ui"
+  fi
+}
+
 tap() {
   local at x y
-  at=$(ui_node "$@") || { cp -f "$lab/ui.xml" /tmp/pipe-android-last-ui.xml 2>/dev/null || true; fail "$check (missing $2)"; }
+  at=$(ui_node "$@") || { save_sanitized_ui; fail "$check (missing $2)"; }
   read -r x y <<< "$at"
   "${device[@]}" shell input tap "$x" "$y"
+}
+
+tap_desc() {
+  local at x y
+  at=$(ui_attr "$1") || { save_sanitized_ui; fail "$check (missing desc $1)"; }
+  read -r x y <<< "$at"
+  "${device[@]}" shell input tap "$x" "$y"
+}
+
+scroll_to_text() {
+  local label=$1 attempt
+  for attempt in 1 2 3 4 5; do
+    if ui_node text "$label" 2 >/dev/null; then
+      return 0
+    fi
+    "${device[@]}" shell input swipe 540 1500 540 500 300
+    sleep .3
+  done
+  return 1
+}
+
+ui_profile_applied() {
+  local expected=$1 other=$2 deadline=$((SECONDS + ${3:-20}))
+  while (( SECONDS < deadline )); do
+    if timeout 20 "${device[@]}" shell uiautomator dump "$guest_ui" >/dev/null 2>&1 &&
+      timeout 5 "${device[@]}" exec-out cat "$guest_ui" > "$lab/ui.xml" &&
+      python3 - "$lab/ui.xml" "$expected" "$other" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+file, expected, other = sys.argv[1:]
+try:
+    root = ET.parse(file).getroot()
+except (OSError, ET.ParseError):
+    sys.exit(1)
+if root.tag != "hierarchy":
+    sys.exit(1)
+expected_connected = False
+other_connected = False
+for node in root.iter("node"):
+    desc = node.get("content-desc", "")
+    parts = [p.strip() for p in desc.split(",")]
+    if expected in parts and "Connected" in parts:
+        expected_connected = True
+    if other in parts and "Connected" in parts:
+        other_connected = True
+sys.exit(0 if (expected_connected and not other_connected) else 1)
+PY
+    then
+      return 0
+    fi
+    sleep .2
+  done
+  return 1
 }
 
 open_profile() {
@@ -509,9 +680,9 @@ open_profile() {
     sleep .2
   done
   timeout 25 "${device[@]}" shell am start -W -a android.intent.action.MAIN -n "$activity" >> "$lab/import.log" 2>&1
-  tap id tab_settings
+  tap id tab_profiles
   tap id import_profile
-  tap text Paste
+  tap text 'Paste link'
 }
 
 check='Android does not resolve the retired link scheme'
@@ -535,7 +706,7 @@ tap text Cancel
 ui_gone text 'Confirm profile import' ||
   fail "$check (an earlier import dialog is still open)"
 tap id tab_home
-ui_node text 'No server imported' >/dev/null
+ui_node text 'Add your first server' >/dev/null
 open_profile
 ui_node text 'Confirm profile import' >/dev/null
 tap text Add
@@ -661,7 +832,7 @@ fetch_through_server() {
 check='forced Fast over the Android VPN'
 select_tier Fast
 tap id connect
-ui_node detail '· Fast' >/dev/null
+ui_connected_route 'Fast' || fail "$check (not connected on Fast)"
 tun_present
 vpn_process=$(timeout 5 "${device[@]}" shell pidof "$package:vpn" | tr -d '\r')
 [[ $vpn_process =~ ^[0-9]+$ ]]
@@ -673,69 +844,146 @@ pass "$check"
 for tier in Stealth Rescue; do
   check="forced $tier over the Android VPN"
   select_tier "$tier"
-  ui_node detail "· $tier" >/dev/null
+  ui_connected_route "$tier" || fail "$check (not connected on $tier)"
   [[ $(timeout 5 "${device[@]}" shell pidof "$package:vpn" | tr -d '\r') == "$vpn_process" ]]
   fake_ip=$(resolve_fake_ip) || fail "$check (DNS lookup failed)"
   fetch_through_server "${tier,,}" "$fake_ip"
   pass "$check"
 done
 
-check='replacing the tunnel for IPv6 and per-app changes'
+check='replacing the tunnel for inline IPv6 and per-app changes'
 cached_fake_ip=$fake_ip
+
+start_switch_probe() {
+  local prev=$1
+  rm -f "$lab/switch.stop" "$lab/switch.ready" "$lab/switch.new"
+  (
+    trap - ERR
+    attempt=0
+    until [[ -e $lab/switch.stop ]]; do
+      active_tuns=$(vpn_interfaces)
+      [[ -n $active_tuns ]] || { printf 'No TUN during replacement\n'; exit 1; }
+      (( attempt += 1 ))
+      if guest_http "$target_addr" "$target_port" "/switch/$attempt" "$target_name" > "$lab/switch.http" &&
+         check_body "$lab/switch.http" 'switch via Pipe'; then
+        : > "$lab/switch.ready"
+        if [[ $active_tuns != *"$prev"* ]]; then : > "$lab/switch.new"; fi
+      elif [[ $active_tuns != *"$prev"* ]]; then
+        printf 'A fresh connection on the replacement TUN failed\n'
+        exit 1
+      fi
+      sleep .05
+    done
+  ) > "$lab/switch.log" 2>&1 &
+  switch_pid=$!
+  local probe_deadline=$((SECONDS + 12))
+  until [[ -e $lab/switch.ready ]]; do
+    (( SECONDS < probe_deadline )) && kill -0 "$switch_pid" 2>/dev/null || fail "$check (no initial probe)"
+    sleep .05
+  done
+}
+
+finish_switch_probe() {
+  local prev=$1
+  wait_for_tun_replacement "$prev"
+  [[ $(timeout 5 "${device[@]}" shell pidof "$package:vpn" | tr -d '\r') == "$vpn_process" ]]
+  local probe_deadline=$((SECONDS + 12))
+  until [[ -e $lab/switch.new ]]; do
+    (( SECONDS < probe_deadline )) && kill -0 "$switch_pid" 2>/dev/null ||
+      fail "$check (no successful fresh connection on the replacement TUN)"
+    sleep .05
+  done
+  : > "$lab/switch.stop"
+  wait "$switch_pid" || fail "$check (continuous probe failed)"
+  switch_pid=
+}
+
+# Handover 1: inline IPv6 toggle inside Settings.
 previous_tun=$(vpn_interfaces)
 [[ $previous_tun =~ ^tun[0-9]+$ ]]
 tap id tab_settings
-tap id open_apps
+start_switch_probe "$previous_tun"
 tap id ipv6
-tap id per_app
-tap text 'Bypass selected'
+finish_switch_probe "$previous_tun"
 
-# Probe an address that the emulator can also reach directly. The target
-# identifies each connection's owner, including any connection that bypasses
-# the VPN. A connection that entered the old TUN may close at handover.
-(
-  trap - ERR
-  attempt=0
-  until [[ -e $lab/switch.stop ]]; do
-    active_tuns=$(vpn_interfaces)
-    [[ -n $active_tuns ]] || { printf 'No TUN during replacement\n'; exit 1; }
-    (( attempt += 1 ))
-    if guest_http "$target_addr" "$target_port" "/switch/$attempt" "$target_name" > "$lab/switch.http" &&
-       check_body "$lab/switch.http" 'switch via Pipe'; then
-      : > "$lab/switch.ready"
-      if [[ $active_tuns != *"$previous_tun"* ]]; then : > "$lab/switch.new"; fi
-    elif [[ $active_tuns != *"$previous_tun"* ]]; then
-      printf 'A fresh connection on the replacement TUN failed\n'
-      exit 1
-    fi
-    sleep .05
-  done
-) > "$lab/switch.log" 2>&1 &
-switch_pid=$!
-deadline=$((SECONDS + 12))
-until [[ -e $lab/switch.ready ]]; do
-  (( SECONDS < deadline )) && kill -0 "$switch_pid" 2>/dev/null || fail "$check (no initial probe)"
-  sleep .05
-done
+# Handover 2: per-app bypass change inside Per-app VPN Activity.
+previous_tun=$(vpn_interfaces)
+[[ $previous_tun =~ ^tun[0-9]+$ ]]
+tap id open_apps
+tap id per_app_bypass
+start_switch_probe "$previous_tun"
 tap id save
+finish_switch_probe "$previous_tun"
+
 tap id tab_home
-wait_for_tun_replacement "$previous_tun"
-ui_node detail '· Rescue' >/dev/null
-[[ $(timeout 5 "${device[@]}" shell pidof "$package:vpn" | tr -d '\r') == "$vpn_process" ]]
-deadline=$((SECONDS + 12))
-until [[ -e $lab/switch.new ]]; do
-  (( SECONDS < deadline )) && kill -0 "$switch_pid" 2>/dev/null ||
-    fail "$check (no successful fresh connection on the replacement TUN)"
-  sleep .05
-done
-: > "$lab/switch.stop"
-wait "$switch_pid" || fail "$check (continuous probe failed)"
-switch_pid=
+ui_connected_route 'Rescue' || fail "$check (not connected on Rescue)"
 guest_http "$cached_fake_ip" "$target_port" /switch/cached "$target_name" > "$lab/switch-cached.http"
 check_body "$lab/switch-cached.http" 'switch via Pipe'
 if grep -q '^Direct /switch/' "$lab/target.log"; then
   fail "$check (traffic bypassed the VPN)"
 fi
+pass "$check"
+
+check='connected profile A to B handover within the 90 MB VPN PSS budget'
+open_profile "$profile_b"
+tap text Add
+ui_gone text 'Confirm profile import' || fail "$check (the import dialog did not close)"
+ui_node text android-e2e-b >/dev/null
+previous_tun=$(vpn_interfaces)
+[[ $previous_tun =~ ^tun[0-9]+$ ]]
+before_pss=$(vpn_pss) || fail "$check (could not read PSS before profile handover)"
+(
+  trap - ERR
+  while [[ ! -e $lab/handover-pss.stop ]]; do
+    vpn_pss
+    sleep .05
+  done
+) > "$lab/handover-pss.kib" &
+pss_pid=$!
+deadline=$((SECONDS + 10))
+until [[ -s $lab/handover-pss.kib ]]; do
+  (( SECONDS < deadline )) && kill -0 "$pss_pid" 2>/dev/null ||
+    fail "$check (could not start PSS sampling)"
+  sleep .05
+done
+start_switch_probe "$previous_tun"
+tap text android-e2e-b
+finish_switch_probe "$previous_tun"
+: > "$lab/handover-pss.stop"
+wait "$pss_pid"
+pss_pid=
+after_pss=$(vpn_pss) || fail "$check (could not read PSS after profile handover)"
+printf '%s\n' "$before_pss" "$after_pss" >> "$lab/handover-pss.kib"
+peak_pss=$(awk '$1 > peak {peak=$1} END {print peak}' "$lab/handover-pss.kib")
+[[ $(timeout 5 "${device[@]}" shell pidof "$package:vpn" | tr -d '\r') == "$vpn_process" ]]
+printf '%s:vpn profile A->B handover PSS %s KiB before, %s KiB after, %s KiB sampled peak\n' \
+  "$package" "$before_pss" "$after_pss" "$peak_pss"
+(( peak_pss * 1024 <= 90 * 1000 * 1000 )) || fail "$check (sampled peak exceeded 90 MB)"
+if grep -q '^Direct /switch/' "$lab/target.log"; then
+  fail "$check (traffic bypassed the VPN during handover)"
+fi
+ui_profile_applied 'android-e2e-b' 'android-e2e' || fail "$check (applied profile did not switch to android-e2e-b)"
+tap id tab_home
+ui_connected_route 'Rescue' || fail "$check (not connected on Rescue after handover)"
+ui_node contains android-e2e-b >/dev/null || fail "$check (home did not show android-e2e-b)"
+tap id open_logs
+tap text Info
+ui_node contains 'Connected to android-e2e-b' || fail "$check (logs did not confirm connection to android-e2e-b)"
+"${device[@]}" shell input keyevent KEYCODE_BACK
+# Verify DeviceLinkActivity keeps credentials hidden until explicit reveal and hides cleanly.
+tap id tab_profiles
+tap_desc 'Details for android-e2e-b'
+tap text 'Device link & QR'
+ui_node text 'Credentials hidden' >/dev/null || fail "$check (device link did not start hidden)"
+tap text Show
+ui_node text 'Pipe link' >/dev/null || fail "$check (device link did not reveal)"
+scroll_to_text Hide || fail "$check (could not scroll to Hide in DeviceLinkActivity)"
+tap text Hide
+ui_node text 'Credentials hidden' >/dev/null || fail "$check (device link did not hide)"
+"${device[@]}" shell input keyevent KEYCODE_BACK
+"${device[@]}" shell input keyevent KEYCODE_BACK
+tap id tab_home
+ui_connected_route 'Rescue' || fail "$check (not connected after returning home)"
 pass "$check"
 
 check='mode switch within the 90 MB VPN PSS budget'
@@ -779,7 +1027,7 @@ pass "$check"
 
 check='stopping the VPN restores normal host networking'
 "${device[@]}" shell am start -W -n "$activity" > /dev/null
-ui_node detail '· Rescue' >/dev/null
+ui_connected_route 'Rescue' || fail "$check (not connected before stop)"
 tap id connect
 ui_node status 'Not connected' >/dev/null
 stop_deadline=$((SECONDS + 10))
@@ -806,17 +1054,16 @@ open_profile "$without_cdn"
 tap text Add
 ui_gone text 'Confirm profile import' || fail "$check (the import dialog did not close)"
 ui_node text android-no-cdn >/dev/null
+tap text android-no-cdn
 tap id tab_home
 tap id connect
-ui_node detail '· Fast' >/dev/null
+ui_connected_route 'Fast' || fail "$check (not connected on Fast)"
 tun_present
 tap id tab_routing
 ui_node id tier_stealth >/dev/null
-if ui_node id tier_rescue 1 >/dev/null; then
-  fail "$check (Rescue is enabled for a profile without a CDN)"
-fi
+ui_disabled id tier_rescue 10 || fail "$check (Rescue must exist and be disabled for a profile without a CDN)"
 tap id tab_home
-ui_node detail '· Fast' >/dev/null
+ui_connected_route 'Fast' || fail "$check (not connected on Fast)"
 tap id connect
 ui_node status 'Not connected' >/dev/null
 pass "$check"

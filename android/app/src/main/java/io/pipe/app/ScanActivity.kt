@@ -146,6 +146,11 @@ class ScanActivity : Activity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) SecretClipboard.clearExpired(this)
+    }
+
     override fun onPause() {
         textureView.surfaceTextureListener = null
         closeCamera()

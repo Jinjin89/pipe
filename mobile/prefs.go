@@ -50,6 +50,9 @@ func ValidateRelay(rawProfile, code string) string {
 	if err != nil {
 		return "invalid profile"
 	}
+	if containsSecret(&profile, strings.TrimSpace(code)) {
+		return "relay cannot contain links or credentials"
+	}
 	if _, err := config.ParseRelay(code, profile.Host); err != nil {
 		return err.Error()
 	}
@@ -105,9 +108,10 @@ func parseRules(objects []ruleObject) ([]config.Rule, error) {
 }
 
 type settings struct {
-	client    config.ClientOptions
-	apps      appSelection
-	relayHost string
+	client     config.ClientOptions
+	apps       appSelection
+	relayHost  string
+	profileKey string
 }
 
 func prepare(rawProfile, prefsJSON string) (settings, error) {
@@ -173,7 +177,12 @@ func prepareProfile(profile *link.Profile, prefsJSON string) (settings, error) {
 			return settings{}, err
 		}
 	}
-	return settings{client: options, apps: prefs.PerApp, relayHost: relay.Host}, nil
+	return settings{
+		client:     options,
+		apps:       prefs.PerApp,
+		relayHost:  relay.Host,
+		profileKey: profileIdentity(profile),
+	}, nil
 }
 
 // networkClientOptions keeps the TUN in step with the active network while

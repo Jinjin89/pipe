@@ -2,18 +2,30 @@
 <resources>
     <color name="bg">#F4F5F9</color>
     <color name="surface">#FFFFFF</color>
-    <color name="surface2">#F0F1F6</color>
+    <color name="surface2">#ECEFF5</color>
+    <color name="surface_elevated">#FFFFFF</color>
     <color name="text">#1E2230</color>
-    <color name="muted">#6B7280</color>
-    <color name="border">#E4E6EC</color>
+    <color name="muted">#5F6778</color>
+    <color name="hairline">#0D0F172A</color>
     <color name="primary">#4F46E5</color>
     <color name="primary_soft">#E9E8FC</color>
     <color name="on_primary">#FFFFFF</color>
     <color name="connected">#0D9488</color>
+    <color name="connected_text">#086F67</color>
     <color name="connected_soft">#DAF2EF</color>
+    <color name="direct">#475569</color>
+    <color name="direct_soft">#E2E8F0</color>
     <color name="danger">#DC2626</color>
-    <color name="danger_soft">#FBE3E3</color>
+    <color name="danger_text">#B91C1C</color>
+    <color name="danger_soft">#FBE5E5</color>
     <color name="warn">#B45309</color>
+    <color name="warn_text">#92400E</color>
     <color name="warn_soft">#FCEBD3</color>
-    <color name="ripple">#264F46E5</color>
+    <color name="control_border">#737B8C</color>
+    <color name="nav_pill">#E4E7F9</color>
+    <color name="ripple">#1F4F46E5</color>
+    <color name="ripple_neutral">#140F172A</color>
+    <color name="wash_connected">#120D9488</color>
+    <color name="wash_connecting">#124F46E5</color>
+    <color name="wash_blocked">#14DC2626</color>
 </resources>

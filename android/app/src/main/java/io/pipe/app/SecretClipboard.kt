@@ -56,12 +56,22 @@ internal object SecretClipboard {
         val manager = context.getSystemService(ClipboardManager::class.java)
         // Android 10+ may hide the clipboard while the app lacks focus.
         val clip = runCatching { manager.primaryClip }.getOrNull() ?: return
-        owned = null
-        if (clip.itemCount == 1 && expected.matches(
-                clip.description.extras?.getString(MARKER), clip.getItemAt(0).text?.toString()
-            )
-        ) {
-            runCatching { manager.clearPrimaryClip() }
+        val matchesOwned = clip.itemCount == 1 && expected.matches(
+            clip.description.extras?.getString(MARKER),
+            clip.getItemAt(0).text?.toString(),
+        )
+        if (!matchesOwned) {
+            // Confirmed replaced by another clip; release ownership token.
+            owned = null
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Retain ownership token until clearPrimaryClip() succeeds so focus regain can retry.
+            if (runCatching { manager.clearPrimaryClip() }.isSuccess) {
+                owned = null
+            }
+        } else {
+            owned = null
         }
     }
 }

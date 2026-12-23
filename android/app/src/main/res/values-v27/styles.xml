@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Pipe" parent="Theme.Pipe.Base">
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <style name="Theme.Pipe.BottomSheet" parent="Theme.Pipe.BottomSheet.Base">
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

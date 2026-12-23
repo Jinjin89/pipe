@@ -4,4 +4,4 @@
 package version
 
 // Version is the pipe release line.
-const Version = "0.7.11-alpha"
+const Version = "0.7.12-alpha"
