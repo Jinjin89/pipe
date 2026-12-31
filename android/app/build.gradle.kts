@@ -15,7 +15,7 @@ android {
         applicationId = "io.pipe.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 23
+        versionCode = 24
         versionName = pipeVersion
     }
     buildFeatures {
