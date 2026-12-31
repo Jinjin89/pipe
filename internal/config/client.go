@@ -172,8 +172,9 @@ func tunInboundForOS(options ClientOptions, goos string) engine.Object {
 	if options.Mobile {
 		inbound["mtu"] = 9000
 	}
-	if options.Profile != nil {
-		// Each fake-IP destination needs its own UDP session for translation and routing.
+	if options.Profile != nil || len(options.Rules) > 0 {
+		// Recovered fake IPs and user rules both need a routing decision per
+		// destination, even when a socket already has an allowed UDP session.
 		inbound["udp_mapping"] = "address_and_port_dependent"
 	}
 	return inbound
@@ -181,6 +182,20 @@ func tunInboundForOS(options ClientOptions, goos string) engine.Object {
 
 func needsProxy(rules []Rule) bool {
 	return slices.ContainsFunc(rules, func(r Rule) bool { return r.Action == "proxy" })
+}
+
+func isProcessRule(r Rule) bool {
+	return r.Field == "process_name" || r.Field == "process_path" || r.Field == "package_name"
+}
+
+func hasFakeIPProxyRule(rules []Rule) bool {
+	return slices.ContainsFunc(rules, func(r Rule) bool {
+		return r.Action == "proxy" && r.Field != "ip_cidr"
+	})
+}
+
+func usesFakeIP(options ClientOptions) bool {
+	return options.TUN && options.Profile != nil && (options.Mode != Direct || hasFakeIPProxyRule(options.Rules))
 }
 
 func tierOutbounds(options ClientOptions) ([]engine.Object, engine.Relay, error) {
@@ -465,47 +480,70 @@ func clientDNS(options ClientOptions, relay engine.Relay, goos string) engine.Ob
 	private := privateDomains()
 	private["server"] = privateLocalDNS
 	rules = append(rules, private)
-	useFake := options.TUN && options.Profile != nil
-	if useFake {
+	// Direct still needs the shared transport to recover fake IPs cached before
+	// a mode switch. Only DNS rules targeting this server issue new addresses.
+	attachFakeIP := options.TUN && options.Profile != nil
+	if attachFakeIP {
 		servers = append(servers, engine.Object{
 			"type": "fakeip", "tag": "fake-ip", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18",
 		})
 	}
+	useFake := usesFakeIP(options)
+	uncertainProcess := false
 	for _, rule := range options.Rules {
 		if rule.Field == "ip_cidr" {
 			continue
 		}
-		match := engine.Object{rule.Field: rule.Match}
+		// The OS resolver can hide the app at DNS time. Keep subsequent direct
+		// names synthetic until the connection can match the earlier app rule.
+		if useFake && isProcessRule(rule) && (rule.Action == "proxy" || rule.Action == "block") {
+			uncertainProcess = true
+		}
 		switch rule.Action {
 		case "block":
-			match["action"], match["rcode"] = "predefined", "NXDOMAIN"
+			rules = append(rules, engine.Object{rule.Field: rule.Match, "action": "predefined", "rcode": "NXDOMAIN"})
 		case "direct":
 			if useFake {
-				rules = append(rules, fakeIPRule(match), fakeIPHintRule(match))
+				if uncertainProcess {
+					rules = append(rules, fakeIPRule(engine.Object{rule.Field: rule.Match}))
+				}
+				rules = append(rules, fakeIPHintRule(engine.Object{rule.Field: rule.Match}))
 			}
-			match = engine.Object{rule.Field: rule.Match, "server": domesticDoH}
+			rules = append(rules, engine.Object{rule.Field: rule.Match, "server": domesticDoH})
 		case "proxy":
 			if useFake {
-				rules = append(rules, fakeIPRule(match), fakeIPHintRule(match))
+				rules = append(rules,
+					fakeIPRule(engine.Object{rule.Field: rule.Match}),
+					fakeIPHintRule(engine.Object{rule.Field: rule.Match}),
+				)
 			}
-			// Keep the nested match in the preceding rule action-free.
-			match = engine.Object{rule.Field: rule.Match, "server": "proxy-doh"}
+			rules = append(rules, engine.Object{rule.Field: rule.Match, "server": "proxy-doh"})
 		}
-		rules = append(rules, match)
-	}
-	// In TUN mode every A/AAAA answer is a fake IP, domestic names included, so
-	// apps never hold a real address: the engine picks the address family per
-	// connection and falls back itself. Other query types follow the rules below.
-	if useFake {
-		rules = append(rules, fakeIPRule(nil), fakeIPHintRule(nil))
 	}
 	if options.Mode == Smart {
 		if options.Profile != nil {
+			if useFake {
+				rules = append(rules, fakeIPRule(smartProxyGoogleDomains()), fakeIPHintRule(smartProxyGoogleDomains()))
+			}
 			google := smartProxyGoogleDomains()
 			google["server"] = "proxy-doh"
 			rules = append(rules, google)
 		}
+		if useFake {
+			if uncertainProcess {
+				rules = append(rules, fakeIPRule(engine.Object{"rule_set": "geosite-cn"}))
+			}
+			rules = append(rules, fakeIPHintRule(engine.Object{"rule_set": "geosite-cn"}))
+		}
 		rules = append(rules, engine.Object{"rule_set": "geosite-cn", "server": domesticDoH})
+	}
+	// Direct can decide unmatched names at DNS time unless an earlier app rule
+	// may proxy or block them. Suppress hints either way to preserve routing under ECH.
+	if useFake {
+		if options.Mode != Direct || uncertainProcess {
+			rules = append(rules, fakeIPRule(nil))
+		}
+		rules = append(rules, fakeIPHintRule(nil))
 	}
 	dns := engine.Object{"servers": servers, "rules": rules, "final": final, "reverse_mapping": true}
 	if !options.IPv6 {
@@ -579,6 +617,7 @@ func fakeIPRule(match engine.Object) engine.Object {
 
 func fakeIPHintRule(match engine.Object) engine.Object {
 	// HTTPS and SVCB can carry real address hints that bypass the fake-IP table.
+	// Even on direct names, ECH's outer SNI can override the domain used for routing.
 	return engine.Object{
 		"type": "logical", "mode": "and", "rules": fakeIPConditions([]string{"HTTPS", "SVCB"}, match),
 		"action": "predefined", "rcode": "NOERROR",

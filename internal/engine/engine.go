@@ -37,7 +37,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
-	"github.com/sagernet/sing-box/dns/transport/fakeip"
 	"github.com/sagernet/sing-box/dns/transport/hosts"
 	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/log"
@@ -203,11 +202,12 @@ func New(ctx context.Context, options Options) (*Instance, error) {
 	dns.RegisterTransport[struct{}](dnsTransport, LANDNSType, func(ctx context.Context, logger log.ContextLogger, tag string, _ struct{}) (adapter.DNSTransport, error) {
 		return newLANDNS(ctx, logger, tag, options.LANDNSServers, tunAddresses(options.Config))
 	})
-	if options.FakeIP != nil {
-		dns.RegisterTransport[option.FakeIPDNSServerOptions](dnsTransport, C.DNSTypeFakeIP, options.FakeIP.newTransport)
-	} else {
-		fakeip.RegisterTransport(dnsTransport)
-	}
+	dns.RegisterTransport(dnsTransport, C.DNSTypeFakeIP, func(ctx context.Context, logger log.ContextLogger, tag string, opts option.FakeIPDNSServerOptions) (adapter.DNSTransport, error) {
+		if options.FakeIP != nil {
+			return options.FakeIP.newTransport(ctx, logger, tag, opts, instance.LiveIPv6)
+		}
+		return newGatedFakeIPTransport(ctx, logger, tag, opts, instance.LiveIPv6)
+	})
 	certificates := certificate.NewRegistry()
 	if options.GetCertificate != nil {
 		certificate.Register(certificates, SharedCertificate,

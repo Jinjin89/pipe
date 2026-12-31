@@ -16,10 +16,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	mDNS "github.com/miekg/dns"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/service"
 
 	"pipe/internal/engine"
 	"pipe/internal/link"
@@ -129,7 +132,7 @@ func TestGeneratedClientHTTPSFakeIPAndExemptions(t *testing.T) {
 		return nil
 	})
 	pointTestDoHServers(t, options, fixture, map[string]string{domesticDoH: "/direct", "proxy-doh": "/proxy"})
-	dnsAddress := startClientFixture(t, options)
+	dnsAddress, _ := startClientFixture(t, options)
 	for _, queryType := range []uint16{mDNS.TypeHTTPS, mDNS.TypeSVCB} {
 		for _, tc := range []struct {
 			host  string
@@ -234,6 +237,240 @@ func TestSmartGoogleRoutingAndDNS(t *testing.T) {
 	})
 }
 
+func TestScopedTUNFakeIP(t *testing.T) {
+	// The bundled geosite-private sends .example to LAN DNS ahead of user rules.
+	const remote = "remote.pipe-smart-regression.net"
+	const direct = "direct.pipe-smart-regression.net"
+	for _, tc := range []struct {
+		name, mode  string
+		rules       []Rule
+		direct      []string
+		fake        []string
+		exemptProxy string
+	}{
+		{
+			name: "Smart", mode: Smart,
+			direct: []string{"weixin.qq.com", "vweixinf.tc.qq.com", "baidu.com", "google.cn", "connectivitycheck.gstatic.com"},
+			fake: []string{
+				"www.gstatic.com", "fonts.gstatic.com", "dl.google.com", "redirector.bdn.dev",
+				"unclassified.pipe-smart-regression.net",
+			},
+			exemptProxy: "time.google.com",
+		},
+		{
+			name: "Smart overrides", mode: Smart,
+			rules: []Rule{
+				{Field: "domain", Match: "fonts.gstatic.com", Action: "direct"},
+				{Field: "domain", Match: "weixin.qq.com", Action: "proxy"},
+			},
+			direct: []string{"fonts.gstatic.com"},
+			fake:   []string{"weixin.qq.com"},
+		},
+		{
+			name: "Smart process block", mode: Smart,
+			rules: []Rule{
+				{Field: "domain", Match: direct, Action: "direct"},
+				{Field: "process_path", Match: "/usr/bin/blockedapp", Action: "block"},
+				{Field: "domain", Match: remote, Action: "direct"},
+			},
+			direct: []string{direct},
+			fake:   []string{remote, "baidu.com"},
+		},
+		{
+			name: "Global with direct override", mode: Global,
+			rules:  []Rule{{Field: "domain", Match: direct, Action: "direct"}},
+			direct: []string{direct},
+			fake:   []string{"baidu.com"},
+		},
+		{
+			name: "Direct", mode: Direct,
+			direct: []string{remote, "www.gstatic.com", "unclassified.pipe-smart-regression.net"},
+		},
+		{
+			name: "Direct with proxy rule", mode: Direct,
+			rules:  []Rule{{Field: "domain", Match: remote, Action: "proxy"}},
+			direct: []string{direct, "www.gstatic.com"},
+			fake:   []string{remote},
+		},
+		{
+			name: "Direct with package proxy", mode: Direct,
+			rules: []Rule{{Field: "package_name", Match: "net.pipe.regression", Action: "proxy"}},
+			fake:  []string{remote, "baidu.com"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Fail on any unexpected upstream query, even if the client receives
+			// the right answer from another transport.
+			fixture := newTestDoHServer(t, func(path string, q mDNS.Question) []mDNS.RR {
+				host := strings.TrimSuffix(q.Name, ".")
+				var allowed bool
+				switch path {
+				case "/" + domesticDoH:
+					allowed = slices.Contains(tc.direct, host) && (q.Qtype == mDNS.TypeA || q.Qtype == mDNS.TypeAAAA)
+				case "/proxy-doh":
+					allowed = host == tc.exemptProxy && q.Qtype == mDNS.TypeA
+				}
+				if !allowed {
+					t.Errorf("unexpected %s query for %s at %s", mDNS.TypeToString[q.Qtype], host, path)
+				}
+				return smartPolicyDoHAnswers(path, q)
+			})
+			opts := tunClientTestOptions(t, tc.mode, tc.rules, fixture)
+			opts.NetworkIPv6Check = func(string) bool { return true }
+			address, _ := startClientFixture(t, opts)
+			for _, host := range tc.direct {
+				t.Run(host, func(t *testing.T) {
+					if got := lookupTestIPv4(t, address, host).A.String(); got != "223.5.5.5" {
+						t.Errorf("A for %s = %s, want domestic 223.5.5.5", host, got)
+					}
+					response := exchangeTestDNS(t, address, host, mDNS.TypeAAAA)
+					if response.Rcode != mDNS.RcodeSuccess || len(response.Answer) != 1 {
+						t.Fatalf("AAAA for %s returned %v", host, response)
+					}
+					if a, ok := response.Answer[0].(*mDNS.AAAA); !ok || a.AAAA.String() != "2400:3200::1" {
+						t.Errorf("AAAA for %s = %v, want domestic 2400:3200::1", host, response.Answer)
+					}
+					if host == "connectivitycheck.gstatic.com" || (tc.mode == Direct && len(tc.rules) == 0) {
+						return
+					}
+					for _, queryType := range []uint16{mDNS.TypeHTTPS, mDNS.TypeSVCB} {
+						reply := exchangeTestDNS(t, address, host, queryType)
+						if reply.Rcode != mDNS.RcodeSuccess || len(reply.Answer) != 0 {
+							t.Errorf("%s for %s returned %v, want empty NOERROR", mDNS.TypeToString[queryType], host, reply)
+						}
+					}
+				})
+			}
+			for _, host := range tc.fake {
+				t.Run(host, func(t *testing.T) {
+					lookupFakeIPv4(t, address, host)
+				})
+			}
+			if host := tc.exemptProxy; host != "" {
+				response := exchangeTestDNS(t, address, host, mDNS.TypeA)
+				if response.Rcode != mDNS.RcodeSuccess || len(response.Answer) != 2 {
+					t.Fatalf("A for %s returned %v, want both proxy answers", host, response)
+				}
+				if !slices.ContainsFunc(response.Answer, func(rr mDNS.RR) bool {
+					a, ok := rr.(*mDNS.A)
+					return ok && a.A.String() == "142.251.153.120"
+				}) {
+					t.Errorf("A for %s = %v, want proxy answer from /proxy-doh", host, response.Answer)
+				}
+			}
+		})
+	}
+	t.Run("Direct with process block and domain proxy", func(t *testing.T) {
+		rules := []Rule{
+			{Field: "process_name", Match: "blockedapp", Action: "block"},
+			{Field: "domain", Match: remote, Action: "proxy"},
+		}
+		checkFakeIPWithLiveIPv6(t, Direct, rules, direct)
+	})
+}
+
+func TestTUNFakeIPFollowsLiveIPv6(t *testing.T) {
+	checkFakeIPWithLiveIPv6(t, Smart, nil, "www.gstatic.com")
+}
+
+func checkFakeIPWithLiveIPv6(t *testing.T, mode string, rules []Rule, host string) {
+	t.Helper()
+	fixture := newTestDoHServer(t, func(path string, q mDNS.Question) []mDNS.RR {
+		t.Errorf("unexpected upstream %s query for %s at %s", mDNS.TypeToString[q.Qtype], q.Name, path)
+		return nil
+	})
+	var live atomic.Bool
+	live.Store(true)
+	opts := tunClientTestOptions(t, mode, rules, fixture)
+	opts.NetworkIPv6Check = func(string) bool { return live.Load() }
+	address, instance := startClientFixture(t, opts)
+	for _, available := range []bool{true, false, true} {
+		live.Store(available)
+		if got := instance.RefreshLiveIPv6(); got != available || instance.LiveIPv6() != available {
+			t.Fatalf("refreshed LiveIPv6 = %t, want %t", got, available)
+		}
+		lookupFakeIPv4(t, address, host)
+		response := exchangeTestDNS(t, address, host, mDNS.TypeAAAA)
+		if response.Rcode != mDNS.RcodeSuccess {
+			t.Fatalf("AAAA with LiveIPv6 = %t returned %v", available, response)
+		}
+		if !available {
+			if len(response.Answer) != 0 {
+				t.Fatalf("AAAA with IPv6 unavailable = %v, want empty NOERROR", response.Answer)
+			}
+			continue
+		}
+		if len(response.Answer) != 1 {
+			t.Fatalf("AAAA with IPv6 available = %v, want one FakeIP", response.Answer)
+		}
+		a, ok := response.Answer[0].(*mDNS.AAAA)
+		if !ok || !netip.MustParsePrefix("fc00::/18").Contains(netip.MustParseAddr(a.AAAA.String())) || a.Hdr.Ttl != 1 {
+			t.Fatalf("AAAA for %s = %v, want FakeIP with TTL 1", host, response.Answer)
+		}
+	}
+}
+
+func TestTUNFakeIPRecoveryInDirect(t *testing.T) {
+	const cachedHost = "cached.pipe-smart-regression.net"
+	const newHost = "new.pipe-smart-regression.net"
+	shared := &engine.FakeIP{}
+	t.Cleanup(func() {
+		if err := shared.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	fixture := newTestDoHServer(t, func(path string, q mDNS.Question) []mDNS.RR {
+		if path != "/"+domesticDoH || q.Name != mDNS.Fqdn(newHost) || q.Qtype != mDNS.TypeA {
+			t.Errorf("unexpected upstream %s query for %s at %s", mDNS.TypeToString[q.Qtype], q.Name, path)
+		}
+		return smartPolicyDoHAnswers(path, q)
+	})
+	global := tunClientTestOptions(t, Global, nil, fixture)
+	global.FakeIP = shared
+	address, first := startClientFixture(t, global)
+	cached := netip.MustParseAddr(lookupFakeIPv4(t, address, cachedHost))
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	direct := tunClientTestOptions(t, Direct, nil, fixture)
+	direct.FakeIP = shared
+	address, replacement := startClientFixture(t, direct)
+	if got := lookupTestIPv4(t, address, newHost).A.String(); got != "223.5.5.5" {
+		t.Errorf("Direct A for %s = %s, want domestic 223.5.5.5", newHost, got)
+	}
+	transports := service.FromContext[adapter.DNSTransportManager](replacement.ProbeContext(t.Context()))
+	if transports == nil || transports.FakeIP() == nil {
+		t.Fatal("Direct engine lost the shared FakeIP transport")
+	}
+	if got, ok := transports.FakeIP().Store().Lookup(cached); !ok || got != cachedHost {
+		t.Errorf("Direct recovered %s as %q, found %t, want %s", cached, got, ok, cachedHost)
+	}
+}
+
+func lookupTestIPv4(t *testing.T, address, host string) *mDNS.A {
+	t.Helper()
+	response := exchangeTestDNS(t, address, host, mDNS.TypeA)
+	if response.Rcode != mDNS.RcodeSuccess || len(response.Answer) != 1 {
+		t.Fatalf("A for %s returned %v", host, response)
+	}
+	a, ok := response.Answer[0].(*mDNS.A)
+	if !ok {
+		t.Fatalf("A for %s got %v", host, response.Answer)
+	}
+	return a
+}
+
+func lookupFakeIPv4(t *testing.T, address, host string) string {
+	t.Helper()
+	a := lookupTestIPv4(t, address, host)
+	ip, ok := netip.AddrFromSlice(a.A)
+	if !ok || !netip.MustParsePrefix("198.18.0.0/15").Contains(ip.Unmap()) || a.Hdr.Ttl != 1 {
+		t.Fatalf("A for %s = %v, want a fake IPv4 address with TTL 1", host, a)
+	}
+	return a.A.String()
+}
+
 func TestSmartGeoIPMatchesOnlyLiteralDestinations(t *testing.T) {
 	const host = "unclassified.pipe-smart-regression.net"
 	fixture := newSmartPolicyDoHServer(t)
@@ -242,14 +479,7 @@ func TestSmartGeoIPMatchesOnlyLiteralDestinations(t *testing.T) {
 		{Field: "ip_cidr", Match: "2001:db8::/32", Action: "direct"},
 		{Field: "ip_cidr", Match: "198.18.0.0/15", Action: "block"},
 	})
-	response := exchangeTestDNS(t, matcher.dnsAddress, host, mDNS.TypeA)
-	if len(response.Answer) != 1 {
-		t.Fatalf("fake-IP lookup for %s returned %v", host, response)
-	}
-	fakeAddress, ok := response.Answer[0].(*mDNS.A)
-	if !ok || !netip.MustParsePrefix("198.18.0.0/15").Contains(netip.MustParseAddr(fakeAddress.A.String())) {
-		t.Fatalf("lookup for %s did not return a fake IPv4 address: %v", host, response.Answer)
-	}
+	fakeAddress := lookupFakeIPv4(t, matcher.dnsAddress, host)
 	for _, tc := range []struct {
 		name, destination, outbound string
 		final                       bool
@@ -260,7 +490,7 @@ func TestSmartGeoIPMatchesOnlyLiteralDestinations(t *testing.T) {
 		{"China IPv6", "2400:3200::1", "direct", false},
 		{"non-China IP", "142.251.153.120", "proxy", true},
 		{"unknown hostname", host, "proxy", true},
-		{"fake-IP recovery", fakeAddress.A.String(), "proxy", true},
+		{"fake-IP recovery", fakeAddress, "proxy", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := matcher.match(t, tc.destination, tc.outbound); (got == "final") != tc.final {
@@ -276,15 +506,21 @@ type smartPolicyMatcher struct {
 	dnsAddress string
 }
 
-func newSmartPolicyMatcher(t *testing.T, fixture *httptest.Server, rules []Rule) *smartPolicyMatcher {
+func tunClientTestOptions(t *testing.T, mode string, rules []Rule, fixture *httptest.Server) engine.Options {
 	t.Helper()
 	prefs := Defaults()
-	prefs.TUN, prefs.Rules = true, rules
+	prefs.Mode, prefs.TUN, prefs.Rules = mode, true, rules
 	opts, err := BuildClient(ClientOptions{Preferences: prefs, Profile: &link.Profile{Host: "192.0.2.1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pointTestDoHServers(t, opts, fixture, map[string]string{domesticDoH: "/" + domesticDoH, "proxy-doh": "/proxy-doh"})
+	return opts
+}
+
+func newSmartPolicyMatcher(t *testing.T, fixture *httptest.Server, rules []Rule) *smartPolicyMatcher {
+	t.Helper()
+	opts := tunClientTestOptions(t, Smart, rules, fixture)
 
 	// Keep the generated match conditions and send selected routes to local
 	// HTTP listeners that identify the selected outbound and rule set.
@@ -327,7 +563,7 @@ func newSmartPolicyMatcher(t *testing.T, fixture *httptest.Server, rules []Rule)
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	dnsAddress := startClientFixture(t, opts, engine.Object{
+	dnsAddress, _ := startClientFixture(t, opts, engine.Object{
 		"type": "mixed", "tag": "policy-test", "listen": addr.Addr().String(), "listen_port": addr.Port(),
 	})
 	transport := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr.String()})}
@@ -335,7 +571,7 @@ func newSmartPolicyMatcher(t *testing.T, fixture *httptest.Server, rules []Rule)
 	return &smartPolicyMatcher{http: &http.Client{Transport: transport, Timeout: 3 * time.Second}, dnsAddress: dnsAddress}
 }
 
-func startClientFixture(t *testing.T, opts engine.Options, inbounds ...engine.Object) string {
+func startClientFixture(t *testing.T, opts engine.Options, inbounds ...engine.Object) (string, *engine.Instance) {
 	t.Helper()
 	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -365,7 +601,7 @@ func startClientFixture(t *testing.T, opts engine.Options, inbounds ...engine.Ob
 	if err := instance.Start(); err != nil {
 		t.Fatal(err)
 	}
-	return addr.String()
+	return addr.String(), instance
 }
 
 func (m *smartPolicyMatcher) match(t *testing.T, destination, want string) string {
@@ -416,19 +652,25 @@ func exchangeTestDNS(t *testing.T, address, host string, queryType uint16) *mDNS
 
 func newSmartPolicyDoHServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	return newTestDoHServer(t, func(path string, q mDNS.Question) []mDNS.RR {
-		header := mDNS.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: q.Qclass, Ttl: 60}
-		switch {
-		case q.Qtype == mDNS.TypeTXT:
-			return []mDNS.RR{&mDNS.TXT{Hdr: header, Txt: []string{strings.TrimPrefix(path, "/")}}}
-		case q.Qtype == mDNS.TypeA && path == "/proxy-doh":
-			return []mDNS.RR{
-				&mDNS.A{Hdr: header, A: net.IPv4(142, 251, 153, 120)},
-				&mDNS.A{Hdr: header, A: net.IPv4(223, 5, 5, 5)},
-			}
+	return newTestDoHServer(t, smartPolicyDoHAnswers)
+}
+
+func smartPolicyDoHAnswers(path string, q mDNS.Question) []mDNS.RR {
+	header := mDNS.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: q.Qclass, Ttl: 60}
+	switch {
+	case q.Qtype == mDNS.TypeTXT:
+		return []mDNS.RR{&mDNS.TXT{Hdr: header, Txt: []string{strings.TrimPrefix(path, "/")}}}
+	case q.Qtype == mDNS.TypeA && path == "/"+domesticDoH:
+		return []mDNS.RR{&mDNS.A{Hdr: header, A: net.IPv4(223, 5, 5, 5)}}
+	case q.Qtype == mDNS.TypeAAAA && path == "/"+domesticDoH:
+		return []mDNS.RR{&mDNS.AAAA{Hdr: header, AAAA: net.ParseIP("2400:3200::1")}}
+	case q.Qtype == mDNS.TypeA && path == "/proxy-doh":
+		return []mDNS.RR{
+			&mDNS.A{Hdr: header, A: net.IPv4(142, 251, 153, 120)},
+			&mDNS.A{Hdr: header, A: net.IPv4(223, 5, 5, 5)},
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func newTestDoHServer(t *testing.T, answers func(string, mDNS.Question) []mDNS.RR) *httptest.Server {

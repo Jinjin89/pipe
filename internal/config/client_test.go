@@ -536,15 +536,33 @@ func TestTUNInboundForOS(t *testing.T) {
 }
 
 func TestTUNInboundUDPMapping(t *testing.T) {
-	options := ClientOptions{Preferences: Preferences{Mode: Direct, TUN: true}}
-	inbound := tunInboundForOS(options, "darwin")
-	if got, present := inbound["udp_mapping"]; present {
-		t.Errorf("direct-only udp_mapping = %v, want omitted", got)
-	}
-	options.Profile = &link.Profile{Host: "origin.example"}
-	inbound = tunInboundForOS(options, "darwin")
-	if got := inbound["udp_mapping"]; got != "address_and_port_dependent" {
-		t.Errorf("profiled udp_mapping = %v, want address_and_port_dependent", got)
+	profile := &link.Profile{Host: "origin.example"}
+	proxy := []Rule{{Field: "domain", Match: "remote.example", Action: "proxy"}}
+	for _, tc := range []struct {
+		name, mode string
+		profile    *link.Profile
+		rules      []Rule
+		want       bool
+	}{
+		{"Direct without profile", Direct, nil, nil, false},
+		{"Direct with block rule", Direct, nil, []Rule{{Field: "domain", Match: "blocked.example", Action: "block"}}, true},
+		{"Direct with profile", Direct, profile, nil, true},
+		{"Direct with proxy rule", Direct, profile, proxy, true},
+		{"Smart", Smart, profile, nil, true},
+		{"Global", Global, profile, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inbound := tunInboundForOS(ClientOptions{
+				Preferences: Preferences{Mode: tc.mode, TUN: true, Rules: tc.rules}, Profile: tc.profile,
+			}, "darwin")
+			got, present := inbound["udp_mapping"]
+			if !tc.want && present {
+				t.Errorf("udp_mapping = %v, want omitted", got)
+			}
+			if tc.want && got != "address_and_port_dependent" {
+				t.Errorf("udp_mapping = %v, want address_and_port_dependent", got)
+			}
+		})
 	}
 }
 
@@ -611,51 +629,133 @@ func TestTUNAddressFollowsTUNIPv6(t *testing.T) {
 }
 
 func TestTUNFakeIPDNSRules(t *testing.T) {
-	prefs := Defaults()
-	prefs.Mode = Smart
-	prefs.TUN = true
-	prefs.Rules = []Rule{{Field: "domain_suffix", Match: "direct.example", Action: "direct"}}
-	compiled, err := BuildClient(ClientOptions{
-		Preferences: prefs, Profile: &link.Profile{Host: "origin.example"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rules := compiled.Config["dns"].(engine.Object)["rules"].([]engine.Object)
-	wantDirectFake := fakeIPRule(engine.Object{"domain_suffix": "direct.example"})
-	wantDirectHints := fakeIPHintRule(engine.Object{"domain_suffix": "direct.example"})
-	wantDirectDNS := engine.Object{"domain_suffix": "direct.example", "server": domesticDoH}
-	wantAllFake := fakeIPRule(nil)
-	wantAllHints := fakeIPHintRule(nil)
-	wantGoogle := smartProxyGoogleDomains()
-	wantGoogle["server"] = "proxy-doh"
-	wantCN := engine.Object{"rule_set": "geosite-cn", "server": domesticDoH}
-
-	directFakeIdx, directHintsIdx, directDNSIdx := -1, -1, -1
-	allFakeIdx, allHintsIdx, googleIdx, cnIdx := -1, -1, -1, -1
-	for i, r := range rules {
-		switch {
-		case reflect.DeepEqual(r, wantDirectFake):
-			directFakeIdx = i
-		case reflect.DeepEqual(r, wantDirectHints):
-			directHintsIdx = i
-		case reflect.DeepEqual(r, wantDirectDNS):
-			directDNSIdx = i
-		case reflect.DeepEqual(r, wantAllFake):
-			allFakeIdx = i
-		case reflect.DeepEqual(r, wantAllHints):
-			allHintsIdx = i
-		case reflect.DeepEqual(r, wantGoogle):
-			googleIdx = i
-		case reflect.DeepEqual(r, wantCN):
-			cnIdx = i
+	direct := Rule{Field: "domain_suffix", Match: "direct.example", Action: "direct"}
+	proxy := Rule{Field: "domain", Match: "weixin.qq.com", Action: "proxy"}
+	remote := Rule{Field: "domain", Match: "remote.example", Action: "proxy"}
+	cidr := Rule{Field: "ip_cidr", Match: "192.0.2.0/24", Action: "proxy"}
+	process := Rule{Field: "process_name", Match: "curl", Action: "proxy"}
+	block := Rule{Field: "process_name", Match: "blockedapp", Action: "block"}
+	before := Rule{Field: "domain", Match: "direct.before.example", Action: "direct"}
+	after := Rule{Field: "domain", Match: "direct.after.example", Action: "direct"}
+	t.Run("CIDR proxy requires profile", func(t *testing.T) {
+		_, err := BuildClient(ClientOptions{Preferences: Preferences{Mode: Direct, TUN: true, Rules: []Rule{cidr}}})
+		if err == nil {
+			t.Fatal("accepted a proxy CIDR without a profile")
 		}
+	})
+
+	private := privateDomains()
+	private["server"] = privateLocalDNS
+	directHints := fakeIPHintRule(engine.Object{"domain_suffix": direct.Match})
+	directDNS := engine.Object{"domain_suffix": direct.Match, "server": domesticDoH}
+	googleDNS := smartProxyGoogleDomains()
+	googleDNS["server"] = "proxy-doh"
+	processRules := []engine.Object{
+		fakeIPRule(engine.Object{"process_name": process.Match}), fakeIPHintRule(engine.Object{"process_name": process.Match}),
+		{"process_name": process.Match, "server": "proxy-doh"},
 	}
-	if directFakeIdx < 0 || directHintsIdx != directFakeIdx+1 || directDNSIdx <= directHintsIdx {
-		t.Fatalf("direct user rules must fake A/AAAA, empty HTTPS/SVCB, then use domestic DoH (fake=%d, hints=%d, doh=%d)", directFakeIdx, directHintsIdx, directDNSIdx)
+	afterProcess := []engine.Object{
+		fakeIPRule(engine.Object{"domain": after.Match}), fakeIPHintRule(engine.Object{"domain": after.Match}),
+		{"domain": after.Match, "server": domesticDoH},
+		fakeIPRule(smartProxyGoogleDomains()), fakeIPHintRule(smartProxyGoogleDomains()), googleDNS,
+		fakeIPRule(engine.Object{"rule_set": "geosite-cn"}), fakeIPHintRule(engine.Object{"rule_set": "geosite-cn"}),
+		{"rule_set": "geosite-cn", "server": domesticDoH},
+		fakeIPRule(nil), fakeIPHintRule(nil),
 	}
-	if allFakeIdx < 0 || allHintsIdx != allFakeIdx+1 || googleIdx != allHintsIdx+1 || cnIdx != googleIdx+1 {
-		t.Fatalf("expected fake-IP, hints, Google, then geosite-cn (fake=%d, hints=%d, google=%d, cn=%d)", allFakeIdx, allHintsIdx, googleIdx, cnIdx)
+
+	for _, tc := range []struct {
+		name, mode, final string
+		rules             []Rule
+		want              []engine.Object
+	}{
+		{
+			name: "Smart", mode: Smart, final: "proxy-doh", rules: []Rule{direct, proxy},
+			want: []engine.Object{
+				private,
+				directHints, directDNS,
+				fakeIPRule(engine.Object{"domain": proxy.Match}), fakeIPHintRule(engine.Object{"domain": proxy.Match}),
+				{"domain": proxy.Match, "server": "proxy-doh"},
+				fakeIPRule(smartProxyGoogleDomains()), fakeIPHintRule(smartProxyGoogleDomains()), googleDNS,
+				fakeIPHintRule(engine.Object{"rule_set": "geosite-cn"}),
+				{"rule_set": "geosite-cn", "server": domesticDoH},
+				fakeIPRule(nil), fakeIPHintRule(nil),
+			},
+		},
+		{
+			name: "Smart process proxy", mode: Smart, final: "proxy-doh", rules: []Rule{before, process, after},
+			want: slices.Concat([]engine.Object{
+				private,
+				fakeIPHintRule(engine.Object{"domain": before.Match}),
+				{"domain": before.Match, "server": domesticDoH},
+			}, processRules, afterProcess),
+		},
+		{
+			name: "Smart process block", mode: Smart, final: "proxy-doh", rules: []Rule{block, after},
+			want: slices.Concat([]engine.Object{
+				private,
+				{"process_name": block.Match, "action": "predefined", "rcode": "NXDOMAIN"},
+			}, afterProcess),
+		},
+		{
+			name: "Global", mode: Global, final: "proxy-doh", rules: []Rule{direct},
+			want: []engine.Object{private, directHints, directDNS, fakeIPRule(nil), fakeIPHintRule(nil)},
+		},
+		{
+			name: "Direct", mode: Direct, final: domesticDoH,
+			want: []engine.Object{private},
+		},
+		{
+			name: "Direct with CIDR proxy", mode: Direct, final: domesticDoH, rules: []Rule{cidr},
+			want: []engine.Object{private},
+		},
+		{
+			name: "Direct with proxy rule", mode: Direct, final: domesticDoH, rules: []Rule{remote},
+			want: []engine.Object{
+				private,
+				fakeIPRule(engine.Object{"domain": remote.Match}), fakeIPHintRule(engine.Object{"domain": remote.Match}),
+				{"domain": remote.Match, "server": "proxy-doh"},
+				fakeIPHintRule(nil),
+			},
+		},
+		{
+			name: "Direct with process proxy", mode: Direct, final: domesticDoH, rules: []Rule{process},
+			want: slices.Concat([]engine.Object{private}, processRules, []engine.Object{fakeIPRule(nil), fakeIPHintRule(nil)}),
+		},
+		{
+			name: "Direct with process block and domain proxy", mode: Direct, final: domesticDoH, rules: []Rule{block, remote},
+			want: []engine.Object{
+				private,
+				{"process_name": block.Match, "action": "predefined", "rcode": "NXDOMAIN"},
+				fakeIPRule(engine.Object{"domain": remote.Match}), fakeIPHintRule(engine.Object{"domain": remote.Match}),
+				{"domain": remote.Match, "server": "proxy-doh"},
+				fakeIPRule(nil), fakeIPHintRule(nil),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefs := Defaults()
+			prefs.Mode, prefs.TUN, prefs.Rules = tc.mode, true, tc.rules
+			compiled, err := BuildClient(ClientOptions{Preferences: prefs, Profile: &link.Profile{Host: "origin.example"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if server := clientDNSByTag(compiled)["fake-ip"]; server["type"] != "fakeip" {
+				t.Errorf("want attached fake-ip transport for cached addresses, got %v", server)
+			}
+			dns := compiled.Config["dns"].(engine.Object)
+			if dns["final"] != tc.final {
+				t.Errorf("DNS final = %v, want %s", dns["final"], tc.final)
+			}
+			rules := dns["rules"].([]engine.Object)
+			if len(rules) != len(tc.want) {
+				t.Fatalf("got %d DNS rules, want %d: %v", len(rules), len(tc.want), rules)
+			}
+			for i, want := range tc.want {
+				if !reflect.DeepEqual(rules[i], want) {
+					t.Fatalf("DNS rule %d = %v, want %v", i, rules[i], want)
+				}
+			}
+		})
 	}
 }
 
