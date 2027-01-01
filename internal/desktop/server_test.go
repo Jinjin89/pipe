@@ -491,6 +491,24 @@ func TestProfileCopyUsesProtectedClipboard(t *testing.T) {
 	if resp, out := e.api("POST", path, body); resp.StatusCode != http.StatusOK || len(out) != 1 || out["fallback"] != true {
 		t.Fatalf("unsupported clipboard returned %d", resp.StatusCode)
 	}
+	e.srv.cfg.copySensitive = func(value string) error { copied <- value; return nil }
+	if resp, _ := e.api("POST", "/api/profiles", `{"link":"`+testLink(t, "other", "")+`"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("saving second profile returned %d", resp.StatusCode)
+	}
+	if resp, _ := e.api("POST", "/api/profiles/other/activate", ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("activating second profile returned %d", resp.StatusCode)
+	}
+	if resp, _ := e.api("POST", path, `{"format":"link","rev":"`+rev+`","requireActive":true}`); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("copy with requireActive on inactive profile returned %d", resp.StatusCode)
+	}
+	if resp, _ := e.api("POST", path, `{"format":"link","rev":"`+rev+`"}`); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("explicit copy on inactive profile returned %d", resp.StatusCode)
+	}
+	select {
+	case <-copied:
+	default:
+		t.Fatal("explicit copy on inactive profile did not call the protected clipboard")
+	}
 }
 
 func TestImportPreviewShowsEndpoints(t *testing.T) {
@@ -2326,5 +2344,19 @@ func TestProfileSecretEndpoint(t *testing.T) {
 	}
 	if qrSVG, _ := out["qr"].(string); !strings.HasPrefix(qrSVG, "<svg ") {
 		t.Fatalf("missing qr SVG for plain profile")
+	}
+
+	// GET /api/profiles exposes only the non-secret hasProxy boolean.
+	resp, listed := e.api("GET", "/api/profiles", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("list profiles: %d", resp.StatusCode)
+	}
+	seenHasProxy := map[string]bool{}
+	for _, item := range listed["profiles"].([]any) {
+		p := item.(map[string]any)
+		seenHasProxy[p["name"].(string)], _ = p["hasProxy"].(bool)
+	}
+	if !seenHasProxy["phone"] || seenHasProxy["plain"] {
+		t.Fatalf("hasProxy flags = %v, want phone=true plain=false", seenHasProxy)
 	}
 }

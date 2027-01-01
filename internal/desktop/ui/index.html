@@ -56,8 +56,14 @@
         <p class="muted small-text" id="tun-note" hidden></p>
         <div class="proxy-strip" id="proxy-strip" hidden>
           <span class="dot" id="proxy-dot"></span><span class="pill ok" id="tun-badge" hidden>TUN</span><span id="proxy-text"></span>
-          <button class="btn small ghost" id="copy-proxy" title="Copy proxy environment variables">Copy for terminal</button>
+          <button class="btn small ghost" id="copy-proxy" title="Copy local proxy export command for this computer">Copy local command</button>
         </div>
+      </div>
+      <div class="hero-copy" id="hero-copy" role="group" aria-label="Other devices" hidden>
+        <span class="hero-copy-label">Other devices</span>
+        <button class="btn small hero-copy-btn" id="hc-export" type="button" data-format="export" title="Copy Pipe HTTPS proxy export command for other devices" hidden><span class="ic" data-ic="copy"></span><span>Terminal command</span></button>
+        <button class="btn small hero-copy-btn" id="hc-proxy" type="button" data-format="proxy" title="Copy Pipe HTTPS proxy URL for other devices" hidden><span class="ic" data-ic="copy"></span><span>HTTPS proxy</span></button>
+        <button class="btn small hero-copy-btn" id="hc-link" type="button" data-format="link" title="Copy pipe:// device link for other devices"><span class="ic" data-ic="copy"></span><span>Device link</span></button>
       </div>
     </div>
     <section class="card path-card" id="live-path" aria-label="Connection path" data-state="off" data-middle="none" data-up="0" data-down="0">

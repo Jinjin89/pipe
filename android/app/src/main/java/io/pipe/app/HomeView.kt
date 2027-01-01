@@ -188,6 +188,15 @@ internal class HomeView(private val a: Activity, private val act: Actions) {
     private val profileRelayDot = a.pill("Relay", a.c(R.color.primary), a.c(R.color.primary_soft)).apply {
         visibility = View.GONE
     }
+    private var linkTargetId = ""
+    private var linkTargetRev = -1L
+    private val profileLinkShortcut = a.iconAction(R.drawable.ic_link, "Device link", a.c(R.color.muted)) {
+        if (linkTargetId.isNotEmpty() && linkTargetRev >= 0L) {
+            act.openDeviceLink(linkTargetId, linkTargetRev)
+        }
+    }.apply {
+        visibility = View.GONE
+    }
 
     private val mode = Segmented(
         a,
@@ -259,7 +268,7 @@ internal class HomeView(private val a: Activity, private val act: Actions) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = a.dp(68)
-            setPadding(a.dp(18), a.dp(12), a.dp(12), a.dp(12))
+            setPadding(a.dp(18), a.dp(10), a.dp(12), a.dp(10))
         }
         val profileWords = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         val profileTop = LinearLayout(a).apply {
@@ -271,7 +280,8 @@ internal class HomeView(private val a: Activity, private val act: Actions) {
         profileWords.add(profileTop)
         profileWords.add(profileHost, top = 2)
         profileRow.add(profileWords, 0, WRAP, weight = 1f)
-        profileRow.add(a.vectorIcon(R.drawable.ic_chevron_right, a.c(R.color.muted)), a.dp(20), a.dp(20), start = 8)
+        profileRow.add(profileLinkShortcut, a.dp(48), a.dp(48), start = 4)
+        profileRow.add(a.vectorIcon(R.drawable.ic_chevron_right, a.c(R.color.muted)), a.dp(20), a.dp(20), start = 4)
         profileCard.add(profileRow, MATCH, WRAP)
         mainContent.add(profileCard)
 
@@ -538,6 +548,10 @@ internal class HomeView(private val a: Activity, private val act: Actions) {
         } else {
             profileRelayDot.visibility = View.GONE
         }
+        val linkEntry = activeProfile?.takeIf { !isStagedApplied && it.id.isNotEmpty() && it.revision >= 0L }
+        linkTargetId = linkEntry?.id.orEmpty()
+        linkTargetRev = linkEntry?.revision ?: -1L
+        profileLinkShortcut.visibility = if (linkEntry != null) View.VISIBLE else View.GONE
         profileCard.contentDescription = listOfNotNull(
             profileName.text.toString(),
             profileHost.text.toString().ifEmpty { null },

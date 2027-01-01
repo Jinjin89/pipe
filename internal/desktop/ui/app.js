@@ -6,6 +6,7 @@ const ICONS = {
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
   routing: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M8 5h3a5 5 0 0 1 5 5v0M8 19h3a5 5 0 0 0 5-5v0"/>',
   chain: '<path d="M10 13a4 4 0 0 0 6 .3l4-4a4 4 0 0 0-6-5.3l-2.3 2.3M14 11a4 4 0 0 0-6-.3l-4 4a4 4 0 0 0 6 5.3l2.3-2.3"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   profiles: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
   logs: '<path d="M5 4h14v16H5z"/><path d="M8 9h8M8 13h8M8 17h5"/>',
   settings: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
@@ -214,6 +215,7 @@ function applyStatus(st) {
       : `System proxy off · ${addr}`;
   }
   renderTun();
+  renderHeroCopy();
   if (S.page === 'settings') renderHelper();
   // route card
   const pill = $('#route-pill');
@@ -568,6 +570,9 @@ async function loadRouting() {
 const SECRET_TTL_MS = 30000;
 
 let secretState = null;
+let quickCopyState = null;
+let profilesLoading = false;
+let profilesFailed = false;
 
 function parseSVG(text) {
   const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
@@ -578,7 +583,15 @@ function parseSVG(text) {
   return document.importNode(el, true);
 }
 
+function cancelQuickCopy() {
+  if (!quickCopyState) return;
+  const st = quickCopyState;
+  quickCopyState = null;
+  st.abort.abort();
+}
+
 function hideSecrets() {
+  cancelQuickCopy();
   if (!secretState) return;
   const st = secretState;
   secretState = null;
@@ -666,22 +679,23 @@ async function revealSecret(name, box, btn) {
     qrWrap.append(qrEl);
   }
 
-  const field = (label, format, message) => secretField(label, data[format], async () => {
+  const field = (label, format) => secretField(label, data[format], async () => {
     if (secretState !== state || !data[format]) return;
     try {
-      const result = await api('POST', `/profiles/${encodeURIComponent(name)}/copy`, { format, rev }, state.abort.signal);
-      if (secretState !== state) return;
-      if (result?.fallback) await copy(data[format], `${message} (system clipboard)`);
-      else toast(message);
+      await copyProfileFormat(name, format, rev, {
+        value: data[format],
+        signal: state.abort.signal,
+        isCurrent: () => secretState === state,
+      });
     } catch (e) {
       if (secretState === state) toast(e.message);
     }
   });
-  const fields = [field('Link', 'link', 'Device link copied')];
+  const fields = [field('Link', 'link')];
   if (data.proxy) {
     fields.push(
-      field('HTTPS proxy', 'proxy', 'HTTPS proxy URL copied'),
-      field('Terminal command', 'export', 'Terminal command copied'),
+      field('HTTPS proxy', 'proxy'),
+      field('Terminal command', 'export'),
     );
   } else {
     fields.push(h('p', { class: 'muted small-text dlink-note' }, 'This link has no HTTPS proxy.'));
@@ -702,23 +716,119 @@ let profileLoad = 0;
 let profileBatch = null;
 const PROFILE_TIERS = ['fast', 'stealth', 'rescue'];
 
+const COPY_MESSAGES = {
+  link: 'Device link copied',
+  proxy: 'HTTPS proxy URL copied',
+  export: 'Terminal command copied',
+};
+
+function renderHeroCopy() {
+  const wrap = $('#hero-copy');
+  if (!wrap) return;
+  const p = activeProfile();
+  wrap.hidden = !p;
+  if (!p) return;
+  const hasProxy = !!p.hasProxy;
+  $('#hc-export').hidden = !hasProxy;
+  $('#hc-proxy').hidden = !hasProxy;
+  $('#hc-link').hidden = false;
+  const disabled = !!quickCopyState || profilesLoading || profilesFailed || !p.rev;
+  $$('#hero-copy button').forEach((b) => { b.disabled = disabled; });
+}
+
+async function copyProfileFormat(name, format, rev, opts = {}) {
+  const msg = COPY_MESSAGES[format] || 'Copied';
+  const body = opts.requireActive ? { format, rev, requireActive: true } : { format, rev };
+  const result = await api('POST', `/profiles/${encodeURIComponent(name)}/copy`, body, opts.signal);
+  if (opts.isCurrent && !opts.isCurrent()) return;
+  if (result?.fallback) {
+    let value = opts.value || '';
+    if (!value) {
+      let secret = await api('POST', `/profiles/${encodeURIComponent(name)}/secret`, undefined, opts.signal);
+      const gotRev = secret?.rev || '';
+      value = (secret && secret[format]) || '';
+      if (secret) { secret.link = ''; secret.proxy = ''; secret.export = ''; }
+      secret = null;
+      if (opts.isCurrent && !opts.isCurrent()) return;
+      if (!gotRev || gotRev !== rev) {
+        loadProfiles();
+        throw new Error('The profile changed. Try again.');
+      }
+    }
+    if (!value) throw new Error('That value is unavailable for this profile.');
+    if (opts.isCurrent && !opts.isCurrent()) return;
+    await copy(value, `${msg} (system clipboard)`);
+  } else {
+    toast(msg);
+  }
+}
+
+async function quickCopyProfile(format) {
+  if (quickCopyState || profilesLoading || profilesFailed) return;
+  const p = activeProfile();
+  if (!p || !p.rev) return;
+  const btns = $$('#hero-copy button');
+  const focused = btns.includes(document.activeElement) ? document.activeElement : null;
+  const state = { abort: new AbortController(), name: p.name, rev: p.rev };
+  quickCopyState = state;
+  renderHeroCopy();
+  const isCurrent = () => (
+    quickCopyState === state &&
+    document.visibilityState === 'visible' &&
+    S.page === 'home' &&
+    activeProfile()?.name === state.name &&
+    activeProfile()?.rev === state.rev
+  );
+  try {
+    await copyProfileFormat(state.name, format, state.rev, {
+      requireActive: true,
+      signal: state.abort.signal,
+      isCurrent,
+    });
+  } catch (e) {
+    if (quickCopyState === state) {
+      toast(e.message);
+      if (e.status === 409 || e.status === 404) loadProfiles();
+    }
+  } finally {
+    if (quickCopyState === state) quickCopyState = null;
+    renderHeroCopy();
+    if (focused && !focused.hidden && !focused.closest('[hidden]') && (!document.activeElement || document.activeElement === document.body)) {
+      focused.focus({ preventScroll: true });
+    }
+  }
+}
+
 async function loadProfiles() {
   const request = ++profileLoad;
+  profilesLoading = true;
+  renderHeroCopy();
   try {
     const profiles = await api('GET', '/profiles');
     if (request !== profileLoad) return;
-    if (S.profiles && S.profiles.active !== profiles.active) hideSecrets();
+    profilesLoading = false;
+    profilesFailed = false;
+    if (S.profiles && (S.profiles.active !== profiles.active)) hideSecrets();
     for (const previous of S.profiles?.profiles || []) {
       const current = profiles.profiles.find((p) => p.name === previous.name);
       const relayChanged = current?.relay?.host !== previous.relay?.host || current?.relay?.on !== previous.relay?.on;
       if (!current || current.rev !== previous.rev || relayChanged) clearProfileTest(previous.name);
     }
     S.profiles = profiles;
+    renderHeroCopy();
     renderProfiles();
     updatePowerEnabled();
     renderRoutingTiles();
     renderPath();
-  } catch (e) { if (request === profileLoad) toast(e.message); }
+  } catch (e) {
+    if (request === profileLoad) {
+      profilesLoading = false;
+      profilesFailed = true;
+      cancelQuickCopy();
+      renderHeroCopy();
+      toast(e.message);
+    }
+  }
 }
 
 function publishMeasurement(result) {
@@ -1260,6 +1370,7 @@ function wire() {
     const a = (S.status && S.status.listen) || '127.0.0.1:7890';
     copy(`export https_proxy=http://${a} http_proxy=http://${a} all_proxy=socks5://${a}`, 'Copied. Paste it in your terminal.');
   });
+  $$('#hero-copy button').forEach((b) => b.addEventListener('click', () => quickCopyProfile(b.dataset.format)));
   $('#quit').addEventListener('click', () => confirmSheet('Quit Pipe?', 'This disconnects and turns off the system proxy.', 'Quit', async () => {
     try {
       await api('POST', '/quit');

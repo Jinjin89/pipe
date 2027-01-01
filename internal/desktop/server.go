@@ -1421,16 +1421,29 @@ func (s *Server) profileSecret(r *http.Request) (any, error) {
 }
 
 func (s *Server) copyProfileSecret(r *http.Request) (any, error) {
-	var body struct{ Format, Rev string }
+	var body struct {
+		Format        string `json:"format"`
+		Rev           string `json:"rev"`
+		RequireActive bool   `json:"requireActive"`
+	}
 	if err := readJSON(r, &body, 1024); err != nil {
 		return nil, err
+	}
+	if body.RequireActive {
+		name, err := s.storedName(r)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(s.store.Snapshot().Active, name) {
+			return nil, &apiError{status: http.StatusConflict, msg: "The active profile changed. Try again."}
+		}
 	}
 	profile, rev, err := s.secretProfile(r)
 	if err != nil {
 		return nil, err
 	}
 	if rev != body.Rev {
-		return nil, &apiError{status: http.StatusConflict, msg: "The profile changed. Open its device link again."}
+		return nil, &apiError{status: http.StatusConflict, msg: "The profile changed. Try again."}
 	}
 	var value string
 	switch body.Format {

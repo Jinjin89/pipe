@@ -335,6 +335,7 @@ type ProfileInfo struct {
 	Routes      []string             `json:"routes"`
 	Fingerprint string               `json:"fingerprint"`
 	Relay       ProfileRelay         `json:"relay"`
+	HasProxy    bool                 `json:"hasProxy,omitempty"`
 	Rev         string               `json:"rev,omitempty"`
 	Measurement *profileTestResponse `json:"measurement,omitempty"`
 }
@@ -380,7 +381,7 @@ func infoFor(name string, p link.Profile, revision string) ProfileInfo {
 	for _, b := range sum[:6] {
 		fp = append(fp, fmt.Sprintf("%02X", b))
 	}
-	return ProfileInfo{Name: name, Server: p.Host, Routes: routes, Fingerprint: strings.Join(fp, ":"), Rev: revision}
+	return ProfileInfo{Name: name, Server: p.Host, Routes: routes, Fingerprint: strings.Join(fp, ":"), HasProxy: p.HTTPSProxy != "", Rev: revision}
 }
 
 type cachedProfileInfo struct {
