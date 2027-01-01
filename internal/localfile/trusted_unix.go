@@ -58,8 +58,17 @@ func checkExecutable(f *os.File) error {
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return err
 	}
-	if st.Uid != 0 || st.Mode&022 != 0 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0111 == 0 {
-		return fmt.Errorf("%s must be a root-owned, protected executable", f.Name())
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("%s must be a regular executable file", f.Name())
+	}
+	if st.Uid != 0 {
+		return fmt.Errorf("%s is owned by uid %d, not root; run: sudo chown root:root %q", f.Name(), st.Uid, f.Name())
+	}
+	if st.Mode&022 != 0 {
+		return fmt.Errorf("%s has mode %04o (group- or world-writable); run: sudo chmod go-w %q", f.Name(), st.Mode&07777, f.Name())
+	}
+	if st.Mode&0111 == 0 {
+		return fmt.Errorf("%s is not executable (mode %04o); run: sudo chmod 0755 %q", f.Name(), st.Mode&07777, f.Name())
 	}
 	if err := CheckFDNoNonOwnerWriteACL(int(f.Fd()), 0); err != nil {
 		return fmt.Errorf("%s must not grant write access through an ACL: %w", f.Name(), err)
@@ -114,9 +123,17 @@ func trustedDirectory(path string, create bool) (int, error) {
 	parts := strings.Split(strings.TrimPrefix(filepath.Clean(path), "/"), "/")
 	for i := 0; ; i++ {
 		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil || st.Uid != 0 || st.Mode&022 != 0 {
+		if err := unix.Fstat(fd, &st); err != nil {
 			unix.Close(fd)
-			return -1, fmt.Errorf("directory %s must be owned by root and protected from group and other writes", current)
+			return -1, fmt.Errorf("stat directory %s: %w", current, err)
+		}
+		if st.Uid != 0 {
+			unix.Close(fd)
+			return -1, fmt.Errorf("directory %s is owned by uid %d, not root; install Pipe in a root-owned directory (such as /usr/local/bin) or run: sudo chown root:root %q", current, st.Uid, current)
+		}
+		if st.Mode&022 != 0 {
+			unix.Close(fd)
+			return -1, fmt.Errorf("directory %s has mode %04o (group- or world-writable); run: sudo chmod go-w %q", current, st.Mode&07777, current)
 		}
 		if err := CheckFDNoNonOwnerWriteACL(fd, 0); err != nil {
 			unix.Close(fd)
@@ -242,9 +259,13 @@ func ownerProtectedDirectory(path string, uid uint32) (int, error) {
 			return -1, err
 		}
 		if leaf {
-			if st.Uid != uid || st.Mode&022 != 0 {
+			if st.Uid != uid {
 				unix.Close(fd)
-				return -1, fmt.Errorf("directory %s must be owned by the current user and not writable by others", current)
+				return -1, fmt.Errorf("directory %s is owned by uid %d, not current uid %d", current, st.Uid, uid)
+			}
+			if st.Mode&022 != 0 {
+				unix.Close(fd)
+				return -1, fmt.Errorf("directory %s has mode %04o (group- or world-writable); run: chmod go-w %q", current, st.Mode&07777, current)
 			}
 			if err := CheckFDNoNonOwnerWriteACL(fd, uid); err != nil {
 				unix.Close(fd)
@@ -252,16 +273,14 @@ func ownerProtectedDirectory(path string, uid uint32) (int, error) {
 			}
 			return fd, nil
 		}
-		stickyRoot := st.Uid == 0 && st.Mode&unix.S_ISVTX != 0
-		if (st.Uid != 0 && st.Uid != uid) || (st.Mode&022 != 0 && !stickyRoot) {
+		// Non-root portable clients (e.g. on shared HPC/cluster filesystems)
+		// routinely sit under group-writable, setgid, or admin-owned parent
+		// directories without sudo. Keep strict owner/mode checks on the leaf
+		// directory and executable, and still reject non-sticky world-writable
+		// ancestors where any unrelated user could swap the directory.
+		if st.Mode&0002 != 0 && st.Mode&unix.S_ISVTX == 0 {
 			unix.Close(fd)
-			return -1, fmt.Errorf("directory %s must be protected from writes by other users", current)
-		}
-		if !stickyRoot {
-			if err := CheckFDNoNonOwnerWriteACL(fd, st.Uid); err != nil {
-				unix.Close(fd)
-				return -1, fmt.Errorf("directory %s must not grant write access through an ACL: %w", current, err)
-			}
+			return -1, fmt.Errorf("directory %s has mode %04o (world-writable without sticky bit); run: chmod o-w %q", current, st.Mode&07777, current)
 		}
 		part := parts[i]
 		current = filepath.Join(current, part)

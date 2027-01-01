@@ -78,15 +78,32 @@ func prepareLockDirectory(path string, uid uint32, create, private bool) error {
 		return err
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || (st.Uid != uid && st.Uid != 0) {
-		return fmt.Errorf("unprotected update lock directory %s", path)
+	if !ok || !info.IsDir() {
+		return fmt.Errorf("unprotected update lock directory %s: must be a directory", path)
 	}
 	mode := info.Mode()
-	if private && (st.Uid != uid || mode.Perm()&0077 != 0) {
-		return fmt.Errorf("update state directory %s must be private and owned by the current user", path)
+	if private {
+		if st.Uid != uid {
+			return fmt.Errorf("update state directory %s is owned by uid %d, not current uid %d", path, st.Uid, uid)
+		}
+		if mode.Perm()&0077 != 0 {
+			return fmt.Errorf("update state directory %s has mode %04o; run: chmod 0700 %q", path, mode.Perm(), path)
+		}
+		return nil
 	}
-	if mode.Perm()&0022 != 0 && (st.Uid != 0 || mode&os.ModeSticky == 0) {
-		return fmt.Errorf("update lock directory %s must be protected from writes by other users", path)
+	if uid == 0 {
+		if st.Uid != 0 {
+			return fmt.Errorf("unprotected update lock directory %s: owned by uid %d, not root", path, st.Uid)
+		}
+		if mode.Perm()&0022 != 0 && mode&os.ModeSticky == 0 {
+			return fmt.Errorf("update lock directory %s has mode %04o (group- or world-writable); run: chmod go-w %q", path, mode.Perm(), path)
+		}
+		return nil
+	}
+	// Non-root portable clients (e.g. on shared HPC/cluster filesystems) often
+	// have group-writable, setgid, or admin-owned ancestors without sudo.
+	if mode.Perm()&0002 != 0 && mode&os.ModeSticky == 0 {
+		return fmt.Errorf("update lock directory %s has mode %04o (world-writable without sticky bit); run: chmod o-w %q", path, mode.Perm(), path)
 	}
 	return nil
 }

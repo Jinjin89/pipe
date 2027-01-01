@@ -5,10 +5,12 @@ package update
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,8 +23,16 @@ func TestStageRejectsUnsafeAncestorsBeforeCreatingDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(parent, "owned", "updates")
-	if err := privateDir(dir); err == nil {
-		t.Error("private stage accepted a replaceable ancestor")
+	err := privateDir(dir)
+	if err == nil {
+		t.Fatal("private stage accepted a replaceable ancestor")
+	}
+	wantFix := "chmod o-w"
+	if os.Geteuid() == 0 {
+		wantFix = "chmod go-w"
+	}
+	if !errors.Is(err, errUnsafeDirectory) || !strings.Contains(err.Error(), parent) || !strings.Contains(err.Error(), "0777") || !strings.Contains(err.Error(), wantFix) {
+		t.Fatalf("unexpected error diagnostic: %v", err)
 	}
 	if _, err := os.Stat(filepath.Dir(dir)); !os.IsNotExist(err) {
 		t.Fatalf("stage created a child in an unsafe directory: %v", err)
